@@ -1,0 +1,775 @@
+//! The window: no system frame, sleeps until something happens, draws at the screen's own pace while something moves.
+use crate::app::*;
+use crate::backend::{Cmd, Ev};
+use crate::gfx::*;
+use crate::model::*;
+use crate::ui::*;
+use crate::{demo, smtc, views};
+use std::cell::RefCell;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, Result, w};
+
+const WAKE: u32 = WM_APP + 1;
+const SHOW: u32 = WM_APP + 2;
+const CLASS: PCWSTR = w!("RustifyWindow");
+
+struct State {
+    app: App,
+    ui: Ui,
+    rx: Receiver<Ev>,
+    smtc: Option<smtc::Controls>,
+    hot: Vec<Rect>,
+    /// Frames still owed: a click changes things after they were drawn, so it always gets a second one.
+    due: u8,
+    last: Instant,
+    moving: bool,
+    high: u16,
+    title: String,
+    before_full: Option<(WINDOW_STYLE, RECT)>,
+}
+
+thread_local!(static S: RefCell<Option<State>> = const { RefCell::new(None) });
+
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    S.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+pub fn fail(s: &str) {
+    let t: Vec<u16> = s.encode_utf16().chain([0]).collect();
+    unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), w!("Rustify"), MB_ICONERROR) };
+}
+
+impl State {
+    fn frame(&mut self) -> windows::core::Result<()> {
+        let now = Instant::now();
+        let dt = (now - self.last).as_secs_f32();
+        self.last = now;
+        // the first frame after a rest counts as one refresh, not as the whole rest
+        let dt = if self.ui.more { dt.min(0.05) } else { 1.0 / 60.0 };
+        self.due = self.due.saturating_sub(1);
+        self.app.now = unix_now();
+        while let Ok(e) = self.rx.try_recv() {
+            self.app.on(e, &mut self.ui);
+        }
+        for p in smtc::take() {
+            let a = match p {
+                smtc::Press::Play if !self.app.p.playing => Act::Toggle,
+                smtc::Press::Pause if self.app.p.playing => Act::Toggle,
+                smtc::Press::Next => Act::Next,
+                smtc::Press::Prev => Act::Prev,
+                smtc::Press::Seek(ms) => Act::Seek(ms),
+                _ => continue,
+            };
+            self.app.acts.push(a);
+        }
+        self.keys();
+        self.ui.begin(dt);
+        self.hot = views::draw(&mut self.app, &mut self.ui);
+        let acted = !self.app.acts.is_empty();
+        self.app.run(&mut self.ui);
+        if acted {
+            self.due = 2;
+        }
+        self.ui.end()
+    }
+
+    /// Typing goes to the focused box; without one, Spotify's shortcuts apply.
+    fn keys(&mut self) {
+        let (app, i) = (&mut self.app, &mut self.ui.i);
+        if app.field.focus {
+            if app.field.edit(i, paste, copy) {
+                app.drop_open = true;
+                app.typed();
+            }
+        } else if app.lib_find.focus {
+            app.lib_find.edit(i, paste, copy);
+            if i.keys.contains(&Key::Esc) {
+                app.lib_find = Field::default();
+            }
+        } else {
+            for k in &i.keys {
+                let a = match k {
+                    Key::Space => Act::Toggle,
+                    Key::Right if i.ctrl => Act::Next,
+                    Key::Left if i.ctrl => Act::Prev,
+                    Key::Up if i.ctrl => Act::Volume((app.set.volume + 0.1).min(1.0)),
+                    Key::Down if i.ctrl => Act::Volume((app.set.volume - 0.1).max(0.0)),
+                    Key::Char('S') => Act::Shuffle,
+                    Key::Char('R') => Act::Repeat,
+                    Key::Esc if app.full && app.menu.is_none() => Act::Full,
+                    _ => continue,
+                };
+                app.acts.push(a);
+            }
+        }
+        for k in &i.keys {
+            match k {
+                Key::Char('L' | 'K') => {
+                    (app.field.focus, app.drop_open, app.lib_find.focus) = (true, true, false);
+                    (app.field.anchor, app.field.caret) = (0, app.field.text.len());
+                }
+                Key::Char('+') => app.acts.push(Act::Zoom(app.set.zoom + 0.05)),
+                Key::Char('-') => app.acts.push(Act::Zoom(app.set.zoom - 0.05)),
+                Key::Char('0') => app.acts.push(Act::Zoom(1.05)),
+                _ => {}
+            }
+        }
+    }
+}
+
+// ---------- checking the look without showing a window ----------
+
+/// `--shot out.png [--view playlist] [--size 1354x827] [--scale 1.052] [--at x,y]` draws the demo into a file.
+pub fn shot(args: &[String]) -> Result<()> {
+    let opt = |k: &str, d: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned().unwrap_or(d.to_owned());
+    let pair = |s: String, by: char| -> (f32, f32) { s.split_once(by).map_or((-1.0, -1.0), |(a, b)| (a.parse().unwrap_or(-1.0), b.parse().unwrap_or(-1.0))) };
+    let (w, h) = pair(opt("--size", "1354x827"), 'x');
+    let mut g = Gfx::new()?;
+    g.scale = opt("--scale", "1.052").parse().unwrap_or(1.0);
+    g.attach_offscreen(w as u32, h as u32)?;
+    let mut st = state(g, true, || {});
+    st.app.set.lib_open = opt("--lib", "open") == "open";
+    st.app.set.right = opt("--right", "1").parse().unwrap_or(1);
+    let (x, y) = pair(opt("--at", ""), ',');
+    (st.ui.i.x, st.ui.i.y, st.ui.i.inside) = (x, y, x >= 0.0);
+    let view = opt("--view", "playlist");
+    let scroll: f32 = opt("--scroll", "0").parse().unwrap_or(0.0);
+    for n in 0..70 {
+        std::thread::sleep(Duration::from_millis(4));
+        match n {
+            10 => {
+                let u = |s: &str| Act::Go(Route::Page(format!("spotify:{s}")));
+                let acts = &mut st.app.acts;
+                match view.as_str() {
+                    "playlist" => acts.push(u("playlist:demo0")),
+                    "album" => acts.push(u("album:demo2")),
+                    "artist" => acts.push(u("artist:demo1")),
+                    "liked" => acts.push(Act::Go(Route::Page(LIKED.into()))),
+                    "browse" => acts.push(Act::Go(Route::Browse)),
+                    "search" => acts.push(Act::Go(Route::Search("ar".into()))),
+                    "lyrics" => acts.push(Act::Go(Route::Lyrics)),
+                    "full" => st.app.full = true,
+                    "login" => (st.app.demo, st.app.need_login) = (false, true),
+                    "drop" => {
+                        st.app.field.set("ar");
+                        (st.app.field.focus, st.app.drop_open) = (true, true);
+                        st.app.typed();
+                    }
+                    _ => {}
+                }
+                if opt("--play", "yes") == "yes" {
+                    acts_play(&mut st.app);
+                }
+            }
+            25 => st.app.acts.push(Act::Seek(74_000)),
+            45 => st.ui.i.right = opt("--menu", "") == "yes",
+            30 if scroll > 0.0 => {
+                let k = id(("main", st.app.here));
+                st.ui.scroll_to(k, scroll);
+            }
+            _ => {}
+        }
+        st.ui.more = false;
+        st.frame()?;
+    }
+    st.ui.g.save_png(&opt("--shot", "shot.png"))
+}
+
+fn acts_play(app: &mut App) {
+    app.toast = None;
+    if let Some((tracks, ctx)) = app.tracks_of("spotify:playlist:demo0") {
+        app.acts.push(Act::PlayFrom { tracks, at: 2, ctx });
+    }
+}
+
+fn state(g: Gfx, demo: bool, wake: impl Fn() + Send + Sync + Clone + 'static) -> State {
+    let (tx, cmds) = channel::<Cmd>();
+    let (ev, rx) = channel::<Ev>();
+    std::thread::spawn(move || if demo { demo::run(cmds, ev, wake) } else { crate::backend::run(cmds, ev, wake) });
+    State {
+        app: App::new(Box::new(move |c| drop(tx.send(c))), demo),
+        ui: Ui::new(g),
+        rx,
+        smtc: None,
+        hot: vec![],
+        due: 2,
+        last: Instant::now(),
+        moving: false,
+        high: 0,
+        title: String::new(),
+        before_full: None,
+    }
+}
+
+// ---------- the real window ----------
+
+/// `away` puts the window outside every screen and never takes the focus, for testing while someone uses the PC.
+pub fn run(demo: bool, away: bool) -> Result<()> {
+    unsafe {
+        // LyricDrop looks for a player with "Spotify" in its id; the demo stays out of its way
+        SetCurrentProcessExplicitAppUserModelID(if demo { w!("Rustify.Demo") } else { w!("Rustify.Spotify") })?;
+        let name = if demo { w!("RustifyDemo") } else { w!("Rustify") };
+        let _one = CreateMutexW(None, false, name)?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(h) = FindWindowW(CLASS, name) {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = PostMessageW(Some(h), SHOW, WPARAM(0), LPARAM(0));
+            }
+            return Ok(());
+        }
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let inst: HINSTANCE = GetModuleHandleW(None)?.into();
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hInstance: inst,
+            hIcon: LoadIconW(Some(inst), PCWSTR(1 as _)).unwrap_or_default(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, name, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1360, 840, None, None, Some(inst), None)?;
+        let dark = 1i32;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
+
+        let addr = hwnd.0 as isize;
+        let wake = move || {
+            let _ = PostMessageW(Some(HWND(addr as _)), WAKE, WPARAM(0), LPARAM(0));
+        };
+        let mut st = state(Gfx::new()?, demo, wake);
+        let dpi = GetDpiForWindow(hwnd) as f32 / 96.0;
+        st.ui.g.scale = dpi * st.app.set.zoom;
+        // where it was last time, if that place still is on a screen
+        let place = st.app.set.window.filter(|[x, y, ..]| !MonitorFromPoint(POINT { x: x + 100, y: y + 20 }, MONITOR_DEFAULTTONULL).is_invalid());
+        let maximized = st.app.set.maximized;
+        if let Some([x, y, w, h]) = place {
+            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        // makes Windows apply our frameless layout before anything is shown
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let mut r = RECT::default();
+        GetClientRect(hwnd, &mut r)?;
+        st.ui.g.attach(hwnd, r.right as u32, r.bottom as u32)?;
+        st.smtc = smtc::Controls::new(hwnd, wake).map_err(|e| crate::backend::note(&format!("media controls: {e}"))).ok();
+        st.frame()?; // the first picture exists before the window appears
+        S.with(|s| *s.borrow_mut() = Some(st));
+        if away {
+            let _ = SetWindowPos(hwnd, None, -6000, 0, 1370, 835, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        let _ = ShowWindow(hwnd, if away { SW_SHOWNOACTIVATE } else if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
+
+        let mut msg = MSG::default();
+        loop {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    // graphics and media objects go while Windows' services still run; then nothing is left to wait for
+                    drop(S.with(|s| s.take()));
+                    std::process::exit(0);
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let asleep = IsIconic(hwnd).as_bool();
+            let wait = with(|s| if (s.due > 0 || s.ui.more) && !asleep { 0.0 } else if asleep { if s.app.p.playing { 5.0 } else { f32::MAX } } else { s.ui.wake - s.last.elapsed().as_secs_f32() }).unwrap_or(0.0);
+            if wait > 0.001 {
+                let ms = if wait > 1e6 { INFINITE } else { (wait * 1000.0).ceil() as u32 };
+                if MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) != WAIT_TIMEOUT {
+                    continue;
+                }
+            }
+            tick(hwnd)?;
+        }
+    }
+}
+
+/// Draws one frame, then does what it asked of the window.
+unsafe fn tick(hwnd: HWND) -> Result<()> {
+    unsafe {
+        let asleep = IsIconic(hwnd).as_bool();
+        let Some((acts, cursor, title)) = with(|s| -> Result<_> {
+            if asleep {
+                // hidden: no drawing, but songs still follow each other
+                while let Ok(e) = s.rx.try_recv() {
+                    s.app.on(e, &mut s.ui);
+                }
+                s.last = Instant::now();
+            } else if let Err(e) = s.frame() {
+                // the graphics card went away (driver update, sleep): build everything again
+                if ![0x887A0005u32, 0x887A0007, 0x8899000C].contains(&(e.code().0 as u32)) {
+                    return Err(e);
+                }
+                let (scale, (w, h)) = (s.ui.g.scale, s.ui.g.size);
+                let mut g = Gfx::new()?;
+                g.scale = scale;
+                g.attach(hwnd, w, h)?;
+                s.ui.g = g;
+                s.due = 2;
+            }
+            let mut title = None;
+            if let Some(t) = &s.app.p.cur {
+                if let Some(c) = &mut s.smtc {
+                    if let Err(e) = c.update(t, s.app.p.playing, s.app.p.pos()) {
+                        crate::backend::note(&format!("media controls: {e}"));
+                    }
+                    if let Some((uri, b)) = s.app.art.take() {
+                        let _ = c.art(&uri, &b);
+                    }
+                }
+                let want = if s.app.p.playing { format!("{} - {}", t.artist_line(), t.title) } else { "Rustify".into() };
+                if want != s.title {
+                    s.title = want.clone();
+                    title = Some(want);
+                }
+            }
+            Ok((std::mem::take(&mut s.app.win), s.ui.cursor, title))
+        })
+        .transpose()?
+        else {
+            return Ok(());
+        };
+        if let Some(t) = title {
+            let t: Vec<u16> = t.encode_utf16().chain([0]).collect();
+            let _ = SetWindowTextW(hwnd, PCWSTR(t.as_ptr()));
+        }
+        let mut p = POINT::default();
+        let mut r = RECT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = ScreenToClient(hwnd, &mut p);
+        let _ = GetClientRect(hwnd, &mut r);
+        if with(|s| s.ui.i.inside).unwrap_or(false) && PtInRect(&r, p).as_bool() {
+            set_cursor(cursor);
+        }
+        for a in acts {
+            match a {
+                Act::Minimize => drop(ShowWindow(hwnd, SW_MINIMIZE)),
+                Act::Maximize => drop(ShowWindow(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE })),
+                Act::Quit => drop(PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))),
+                Act::Copy(s) => {
+                    copy(&s);
+                    with(|st| {
+                        st.app.say("Link copied to clipboard");
+                        st.due = 2;
+                    });
+                }
+                Act::Full => full(hwnd),
+                Act::Zoom(_) => {
+                    let dpi = GetDpiForWindow(hwnd) as f32 / 96.0;
+                    with(|s| {
+                        s.ui.g.scale = dpi * s.app.set.zoom;
+                        s.due = 2;
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+unsafe fn set_cursor(c: Cursor) {
+    unsafe {
+        let name = match c {
+            Cursor::Arrow => IDC_ARROW,
+            Cursor::Hand => IDC_HAND,
+            Cursor::Text => IDC_IBEAM,
+            Cursor::Size => IDC_SIZEWE,
+        };
+        SetCursor(LoadCursorW(None, name).ok());
+    }
+}
+
+unsafe fn full(hwnd: HWND) {
+    unsafe {
+        let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+        let mut now = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut now);
+        let Some(back) = with(|s| {
+            s.app.full = !s.app.full;
+            s.due = 2;
+            if s.app.full {
+                s.before_full = Some((style, now));
+                None
+            } else {
+                s.before_full.take()
+            }
+        }) else {
+            return;
+        };
+        let (style, r) = back.unwrap_or_else(|| {
+            let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut m);
+            (WINDOW_STYLE((style.0 & !WS_OVERLAPPEDWINDOW.0) | WS_POPUP.0), m.rcMonitor)
+        });
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style.0 as isize);
+        let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_FRAMECHANGED);
+    }
+}
+
+fn xy(l: LPARAM) -> (i32, i32) {
+    (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32)
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let done = LRESULT(0);
+        let at = |s: &mut State| {
+            let (x, y) = xy(lp);
+            (s.ui.i.x, s.ui.i.y) = (x as f32 / s.ui.g.scale, y as f32 / s.ui.g.scale);
+            s.ui.i.shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            s.ui.i.inside = true;
+            s.due = s.due.max(1);
+        };
+        match m {
+            WM_NCCALCSIZE if wp.0 != 0 => {
+                // keep Windows' invisible resize edges, drop its title bar
+                let p = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
+                let top = p.rgrc[0].top;
+                if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME.0 == 0 {
+                    return done;
+                }
+                DefWindowProcW(hwnd, m, wp, lp);
+                p.rgrc[0].top = top;
+                if IsZoomed(hwnd).as_bool() {
+                    let dpi = GetDpiForWindow(hwnd);
+                    p.rgrc[0].top += GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                }
+                return done;
+            }
+            WM_NCHITTEST => {
+                let r = DefWindowProcW(hwnd, m, wp, lp);
+                if r.0 as u32 != HTCLIENT {
+                    return r;
+                }
+                let (x, y) = xy(lp);
+                let mut p = POINT { x, y };
+                let _ = ScreenToClient(hwnd, &mut p);
+                let zoomed = IsZoomed(hwnd).as_bool();
+                return with(|s| {
+                    if s.app.full {
+                        return LRESULT(HTCLIENT as isize);
+                    }
+                    let (x, y) = (p.x as f32 / s.ui.g.scale, p.y as f32 / s.ui.g.scale);
+                    if y < 5.0 && !zoomed {
+                        LRESULT(HTTOP as isize)
+                    } else if y < 64.0 && !s.hot.iter().any(|r| r.has(x, y)) && s.ui.drag.is_none() {
+                        LRESULT(HTCAPTION as isize)
+                    } else {
+                        LRESULT(HTCLIENT as isize)
+                    }
+                })
+                .unwrap_or(r);
+            }
+            WM_NCLBUTTONDOWN => {
+                with(|s| {
+                    s.app.menu = None;
+                    (s.app.drop_open, s.app.field.focus, s.app.lib_find.focus) = (false, false, false);
+                    s.due = 1;
+                });
+            }
+            WM_MOUSEMOVE => {
+                with(at);
+                let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut t);
+                return done;
+            }
+            WM_MOUSELEAVE => {
+                with(|s| {
+                    s.ui.i.inside = false;
+                    s.due = s.due.max(1);
+                });
+                return done;
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                SetCapture(hwnd);
+                with(|s| {
+                    at(s);
+                    (s.ui.i.down, s.ui.i.pressed, s.due) = (true, true, 2);
+                    s.ui.i.double = m == WM_LBUTTONDBLCLK;
+                });
+                return done;
+            }
+            WM_LBUTTONUP => {
+                let _ = ReleaseCapture();
+                with(|s| {
+                    at(s);
+                    (s.ui.i.down, s.ui.i.released, s.due) = (false, true, 2);
+                });
+                return done;
+            }
+            WM_RBUTTONUP => {
+                with(|s| {
+                    at(s);
+                    (s.ui.i.right, s.due) = (true, 2);
+                });
+                return done;
+            }
+            WM_XBUTTONUP => {
+                with(|s| {
+                    s.app.acts.push(if wp.0 >> 16 == 1 { Act::Back } else { Act::Forward });
+                    s.due = 2;
+                });
+                return LRESULT(1);
+            }
+            WM_MOUSEWHEEL => {
+                with(|s| {
+                    s.ui.i.wheel += (wp.0 >> 16) as i16 as f32 / 120.0;
+                    s.due = s.due.max(1);
+                });
+                return done;
+            }
+            WM_SETCURSOR if lp.0 as u32 & 0xffff == HTCLIENT => {
+                set_cursor(with(|s| s.ui.cursor).unwrap_or_default());
+                return LRESULT(1);
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let (ctrl, alt) = (GetKeyState(VK_CONTROL.0 as i32) < 0, GetKeyState(VK_MENU.0 as i32) < 0);
+                let vk = VIRTUAL_KEY(wp.0 as u16);
+                let hit = with(|s| {
+                    s.ui.i.ctrl = ctrl;
+                    s.ui.i.shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    if alt && (vk == VK_LEFT || vk == VK_RIGHT) {
+                        s.app.acts.push(if vk == VK_LEFT { Act::Back } else { Act::Forward });
+                        s.due = 2;
+                        return true;
+                    }
+                    let k = match vk {
+                        _ if alt => return false,
+                        VK_LEFT => Key::Left,
+                        VK_RIGHT => Key::Right,
+                        VK_UP => Key::Up,
+                        VK_DOWN => Key::Down,
+                        VK_HOME => Key::Home,
+                        VK_END => Key::End,
+                        VK_BACK => Key::Back,
+                        VK_DELETE => Key::Del,
+                        VK_RETURN => Key::Enter,
+                        VK_ESCAPE => Key::Esc,
+                        VK_SPACE => Key::Space,
+                        VK_OEM_PLUS | VK_ADD if ctrl => Key::Char('+'),
+                        VK_OEM_MINUS | VK_SUBTRACT if ctrl => Key::Char('-'),
+                        VIRTUAL_KEY(c @ (0x30 | 0x41..=0x5A)) if ctrl => Key::Char(c as u8 as char),
+                        _ => return false,
+                    };
+                    s.ui.i.keys.push(k);
+                    s.due = 2;
+                    true
+                });
+                if hit == Some(true) {
+                    return done;
+                }
+            }
+            WM_CHAR => {
+                with(|s| {
+                    let u = wp.0 as u16;
+                    if (0xD800..0xDC00).contains(&u) {
+                        s.high = u;
+                    } else {
+                        let pair = [std::mem::take(&mut s.high), u];
+                        s.ui.i.text.push_str(&String::from_utf16_lossy(if pair[0] == 0 { &pair[1..] } else { &pair }));
+                        s.due = 2;
+                    }
+                });
+                return done;
+            }
+            WM_SIZE => {
+                let (w, h) = ((lp.0 & 0xffff) as u32, (lp.0 >> 16 & 0xffff) as u32);
+                with(|s| {
+                    s.app.maximized = wp.0 as u32 == SIZE_MAXIMIZED;
+                    let _ = s.ui.g.resize(w, h);
+                    s.due = 2;
+                });
+                if w > 0 {
+                    let _ = tick(hwnd); // redrawn right here, so the edge never runs ahead of the picture
+                }
+                return done;
+            }
+            WM_DPICHANGED => {
+                let dpi = (wp.0 & 0xffff) as f32 / 96.0;
+                with(|s| s.ui.g.scale = dpi * s.app.set.zoom);
+                let r = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                return done;
+            }
+            WM_GETMINMAXINFO => {
+                let k = GetDpiForWindow(hwnd) as f32 / 96.0;
+                (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: (800.0 * k) as i32, y: (600.0 * k) as i32 };
+                return done;
+            }
+            // while Windows moves the window it runs its own loop, so a timer keeps the picture going
+            WM_ENTERSIZEMOVE => {
+                with(|s| s.moving = true);
+                SetTimer(Some(hwnd), 1, 15, None);
+            }
+            WM_EXITSIZEMOVE => {
+                with(|s| s.moving = false);
+                let _ = KillTimer(Some(hwnd), 1);
+            }
+            WM_TIMER => {
+                if with(|s| s.moving && (s.ui.more || s.due > 0 || s.last.elapsed().as_secs_f32() > s.ui.wake)) == Some(true) {
+                    let _ = tick(hwnd);
+                }
+                return done;
+            }
+            WAKE => {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = tick(hwnd);
+                }
+                with(|s| s.due = s.due.max(1));
+                return done;
+            }
+            SHOW => {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                return done;
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                let _ = ValidateRect(Some(hwnd), None);
+                with(|s| s.due = s.due.max(1));
+                return done;
+            }
+            WM_CLOSE | WM_ENDSESSION => {
+                let mut pl = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                let _ = GetWindowPlacement(hwnd, &mut pl);
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                    r = pl.rcNormalPosition;
+                }
+                let zoomed = IsZoomed(hwnd).as_bool();
+                with(|s| {
+                    if !s.app.full {
+                        s.app.set.window = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
+                        s.app.set.maximized = zoomed;
+                    }
+                    if !s.app.demo {
+                        s.app.gather();
+                        save("settings.json", &s.app.set); // straight to disk: the program ends right after this
+                        save("tints.json", &s.app.tints);
+                    }
+                });
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                PostQuitMessage(0);
+                return done;
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, m, wp, lp)
+    }
+}
+
+// ---------- clipboard ----------
+
+fn paste() -> String {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return String::new();
+        }
+        let mut out = String::new();
+        if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
+            let p = GlobalLock(HGLOBAL(h.0)) as *const u16;
+            if !p.is_null() {
+                let max = GlobalSize(HGLOBAL(h.0)) / 2;
+                let s = std::slice::from_raw_parts(p, max);
+                out = String::from_utf16_lossy(&s[..s.iter().position(|c| *c == 0).unwrap_or(max)]);
+                let _ = GlobalUnlock(HGLOBAL(h.0));
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+fn copy(s: &str) {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        let t: Vec<u16> = s.encode_utf16().chain([0]).collect();
+        if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, t.len() * 2) {
+            let p = GlobalLock(h) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(t.as_ptr(), p, t.len());
+                let _ = GlobalUnlock(h);
+                let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(h.0)));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Thousands of random clicks, scrolls and keys on a copy that only draws into memory: nothing may crash or crawl.
+    #[test]
+    fn random_use() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let mut st = state(Gfx::new().unwrap(), true, || {});
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut roll = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let (mut times, mut seen) = (vec![], std::collections::HashSet::new());
+        for (w, h) in [(1370u32, 835u32), (840, 610), (2560, 1400)] {
+            st.ui.g.attach_offscreen(w, h).unwrap();
+            for n in 0..2500 {
+                let i = &mut st.ui.i;
+                i.inside = true;
+                if n % 4 == 0 {
+                    (i.x, i.y) = (roll(w as u64) as f32, roll(h as u64) as f32);
+                }
+                match n % 4 {
+                    1 => (i.down, i.pressed, i.double) = (true, true, roll(6) == 0),
+                    2 => (i.down, i.released) = (false, true),
+                    3 => match roll(12) {
+                        0 => i.right = true,
+                        1..=5 => i.wheel = roll(9) as f32 - 5.0,
+                        6 => i.text = ["a", "ne", "é", "x y"][roll(4) as usize].into(),
+                        7 => i.keys = vec![[Key::Back, Key::Enter, Key::Down, Key::Up, Key::Esc, Key::Left, Key::End, Key::Space, Key::Char('L'), Key::Char('A')][roll(10) as usize]],
+                        8 if roll(3) == 0 => st.app.acts.push(Act::Seek(170_000)),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                let t = Instant::now();
+                st.frame().unwrap();
+                times.push(t.elapsed().as_secs_f32() * 1000.0);
+                st.app.win.clear(); // no real window, no real clipboard
+                st.app.full = n % 500 > 480;
+                seen.insert(std::mem::discriminant(st.app.route()));
+            }
+        }
+        times.sort_by(f32::total_cmp);
+        let at = |p: f32| times[(times.len() as f32 * p) as usize];
+        println!("{} frames: half under {:.2} ms, 99% under {:.2} ms, worst {:.1} ms; {} kinds of page", times.len(), at(0.5), at(0.99), times.last().unwrap(), seen.len());
+        assert!(seen.len() >= 5, "too few pages reached");
+        assert!(at(0.99) < 16.0, "too slow for 60 frames a second");
+    }
+}

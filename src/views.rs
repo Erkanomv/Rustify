@@ -1,0 +1,1717 @@
+//! Every screen. The numbers are Spotify's own, measured from its window and its web player.
+use crate::app::*;
+use crate::gfx::*;
+use crate::model::*;
+use crate::ui::*;
+use std::sync::Arc;
+
+const TOP: f32 = 64.0;
+const BAR: f32 = 88.0;
+const GAP: f32 = 8.0;
+
+/// Draws one frame. Returns the areas of the title bar that react to clicks, so the rest can drag the window.
+pub fn draw(app: &mut App, ui: &mut Ui) -> Vec<Rect> {
+    let (w, h) = (ui.g.size.0 as f32 / ui.g.scale, ui.g.size.1 as f32 / ui.g.scale);
+    if app.need_login && !app.demo {
+        login(app, ui, w, h);
+        return caption(app, ui, w, 32.0);
+    }
+    if app.full && app.p.cur.is_some() {
+        full(app, ui, w, h);
+        bar(app, ui, rect(0.0, h - BAR, w, BAR));
+        toast(app, ui, w, h);
+        return vec![];
+    }
+    let body = rect(GAP, TOP, w - 2.0 * GAP, h - TOP - BAR);
+    let lyrics = *app.route() == Route::Lyrics;
+
+    // the panels give way in Spotify's order: the right one goes first, then the library folds to icons
+    let mut right_w = if app.set.right > 0 { app.set.right_w } else { 0.0 };
+    let mut lib_w = if app.set.lib_open { app.set.lib_w } else { 72.0 };
+    let room = |l: f32, r: f32| body.w - l - GAP - if r > 0.0 { r + GAP } else { 0.0 };
+    if room(lib_w, right_w) < 416.0 && right_w > 0.0 {
+        right_w = (right_w - (416.0 - room(lib_w, right_w))).max(280.0);
+    }
+    if room(lib_w, right_w) < 416.0 {
+        lib_w = 72.0;
+    }
+    if room(lib_w, right_w) < 416.0 {
+        right_w = 0.0;
+    }
+    let lib = rect(body.x, body.y, lib_w, body.h);
+    let main = rect(lib.right() + GAP, body.y, room(lib_w, right_w), body.h);
+
+    library(app, ui, lib);
+    if lyrics { lyrics_page(app, ui, main) } else { main_view(app, ui, main) }
+    if right_w > 0.0 {
+        let r = rect(main.right() + GAP, body.y, right_w, body.h);
+        if app.set.right == 2 { queue(app, ui, r) } else { now_playing(app, ui, r) }
+        resizer(app, ui, rect(main.right(), body.y, GAP, body.h), 1);
+    }
+    if lib_w > 72.0 {
+        resizer(app, ui, rect(lib.right(), body.y, GAP, body.h), 0);
+    }
+    bar(app, ui, rect(0.0, h - BAR, w, BAR));
+    let hot = top_bar(app, ui, w);
+    toast(app, ui, w, h);
+    menu(app, ui, w, h);
+    hot
+}
+
+/// Full screen: the cover large and centred on its own colour, or the lyrics when they're open.
+fn full(app: &mut App, ui: &mut Ui, w: f32, h: f32) {
+    let r = rect(0.0, 0.0, w, h - BAR);
+    if *app.route() == Route::Lyrics {
+        return lyrics_page(app, ui, r);
+    }
+    let Some(t) = app.p.cur.clone() else { return };
+    let c = tone(app, &t.cover, Kind::Playlist);
+    ui.g.gradient(rect(0.0, 0.0, w, h), &[(0.0, c.mix(BLACK, 0.2)), (1.0, BLACK)]);
+    let s = (h - BAR - 220.0).min(w * 0.6).max(160.0);
+    let p = Rect::centered(w / 2.0, (h - BAR - 80.0) / 2.0, s, s);
+    ui.g.shadow(p, 8.0, 60.0, 8.0, 0.5);
+    ui.pic(&t.cover, p, 8.0, 1.0);
+    ui.g.text_mid(&t.title, 32.0, W::Black, w / 2.0, p.bottom() + 40.0, WHITE);
+    ui.g.text_mid(&t.artist_line(), 16.0, W::Regular, w / 2.0, p.bottom() + 74.0, WHITE.a(0.7));
+}
+
+fn resizer(app: &mut App, ui: &mut Ui, r: Rect, which: u8) {
+    let key = id(("resize", which));
+    let h = ui.hit(key, r);
+    if h.over && ui.i.pressed {
+        ui.drag = Some(key);
+    }
+    let on = ui.drag == Some(key);
+    if h.over || on {
+        ui.cursor = Cursor::Size;
+        ui.g.fill(rect(r.cx() - 0.5, r.y + 8.0, 1.0, r.h - 16.0), if on { WHITE } else { Color(0x7c7c7c, 1.0) });
+    }
+    if on {
+        if which == 0 {
+            app.set.lib_w = (ui.i.x - GAP).clamp(280.0, 420.0)
+        } else {
+            app.set.right_w = (ui.g.size.0 as f32 / ui.g.scale - GAP - ui.i.x).clamp(280.0, 420.0)
+        }
+    }
+}
+
+// ---------- the top ----------
+
+fn caption(app: &mut App, ui: &mut Ui, w: f32, h: f32) -> Vec<Rect> {
+    let mut hot = vec![];
+    let items = [("min", Act::Minimize), (if app.maximized { "restore" } else { "max" }, Act::Maximize), ("x", Act::Quit)];
+    for (i, (icon, act)) in items.into_iter().enumerate() {
+        let r = rect(w - 134.4 + i as f32 * 44.8, 0.0, 44.8, h);
+        let hit = ui.hit(id(("cap", i)), r);
+        if hit.over {
+            ui.g.fill(r, if i == 2 { Color(0xe81123, 1.0) } else { Color(0xffffff, 0.12) });
+        }
+        ui.g.icon(icon, Rect::centered(r.cx(), r.cy(), 16.0, 16.0), if hit.over { WHITE } else { SUB });
+        if hit.click {
+            app.acts.push(act);
+        }
+        hot.push(r);
+    }
+    hot
+}
+
+fn top_bar(app: &mut App, ui: &mut Ui, w: f32) -> Vec<Rect> {
+    let cy = 32.0;
+    let mut hot = caption(app, ui, w, TOP);
+    if ui.icon_btn(id("dots"), "dots", 36.0, cy, 24.0, WHITE, "").click {
+        let mut items = vec![("Quit".to_string(), "x", Act::Quit)];
+        if app.signed_in {
+            items.insert(0, ("Log out".into(), "person", Act::Logout));
+        }
+        app.acts.push(Act::Menu(20.0, 52.0, items));
+    }
+    let back = app.here > 0;
+    let fwd = app.here + 1 < app.history.len();
+    let off = Color(0x535353, 1.0);
+    if ui.icon_btn(id("back"), "back", 83.0, cy, 18.0, if back { SUB } else { off }, if back { "Go back" } else { "" }).click && back {
+        app.acts.push(Act::Back);
+    }
+    if ui.icon_btn(id("fwd"), "fwd", 116.0, cy, 18.0, if fwd { SUB } else { off }, if fwd { "Go forward" } else { "" }).click && fwd {
+        app.acts.push(Act::Forward);
+    }
+    hot.extend([rect(16.0, 12.0, 120.0, 40.0)]);
+
+    // home and search sit in the middle of the window, 474 wide, and shrink when it's tight
+    let sw = 474.0f32.min(w - 2.0 * 226.0);
+    let x0 = (w - sw - 56.0) / 2.0;
+    let home = rect(x0, 8.0, 48.0, 48.0);
+    let hh = ui.button(id("home"), home);
+    let t = ui.ease(id("home"), if hh.over { 1.0 } else { 0.0 }, 22.0);
+    ui.g.circle(home.cx(), cy, 24.0 * (1.0 + 0.04 * t), RAISED.mix(HILITE, t));
+    let on = *app.route() == Route::Home;
+    ui.g.icon(if on { "home_on" } else { "home" }, Rect::centered(home.cx(), cy, 24.0, 24.0), if on { WHITE } else { SUB.mix(WHITE, t) });
+    if hh.over {
+        ui.tip(id("home"), "Home", home);
+    }
+    if hh.click {
+        app.acts.push(Act::Go(Route::Home));
+    }
+
+    let s = rect(x0 + 56.0, 8.0, sw, 48.0);
+    let h = ui.hit(id("search"), s);
+    if h.over {
+        ui.cursor = Cursor::Text;
+    }
+    let t = ui.ease(id("search"), if h.over || app.field.focus { 1.0 } else { 0.0 }, 22.0);
+    ui.g.round(s, 24.0, RAISED.mix(HILITE, t));
+    if app.field.focus {
+        ui.g.outline(s, 24.0, 2.0, WHITE);
+    } else if h.over {
+        ui.g.outline(s, 24.0, 1.0, Color(0x7c7c7c, 0.6));
+    }
+    let si = ui.button(id("search go"), rect(s.x + 8.0, 16.0, 32.0, 32.0));
+    ui.g.icon("search", Rect::centered(s.x + 24.0, cy, 24.0, 24.0), SUB.mix(WHITE, t));
+    let browse = rect(s.right() - 41.0, 20.0, 24.0, 24.0);
+    if sw > 300.0 {
+        ui.g.fill(rect(browse.x - 12.5, 20.0, 1.0, 24.0), Color(0x7c7c7c, 1.0));
+        let on = *app.route() == Route::Browse;
+        if ui.icon_btn(id("browse"), "browse", browse.cx(), cy, 24.0, if on { WHITE } else { SUB }, "Browse").click {
+            app.acts.push(Act::Go(Route::Browse));
+        }
+    }
+    let edge = browse.x - 20.0 - if app.field.text.is_empty() { 0.0 } else { 34.0 };
+    let tx = s.x + 48.0;
+    if app.field.text.is_empty() {
+        ui.g.text("What do you want to play?", 16.0, W::Regular, tx, cy, edge - tx, if app.field.focus { Color(0x7c7c7c, 1.0) } else { SUB });
+    } else if ui.icon_btn(id("clear"), "close", browse.x - 36.0, cy, 20.0, SUB, "Clear search field").click {
+        app.field.set("");
+        app.field.focus = true;
+        app.drop_open = true;
+    }
+    let shift = field_text(ui, &app.field, 16.0, tx, cy, edge - tx);
+    if (h.over && ui.i.pressed && !si.over && ui.i.x < edge) || (si.over && ui.i.pressed) {
+        app.field.focus = true;
+        app.drop_open = true;
+        app.lib_find.focus = false;
+        let i = caret_at(ui, &app.field.text, 16.0, ui.i.x - tx + shift);
+        app.field.caret = i;
+        if !ui.i.shift {
+            app.field.anchor = i;
+        }
+        if ui.i.double {
+            (app.field.anchor, app.field.caret) = (0, app.field.text.len());
+        }
+    }
+    hot.push(rect(x0, 8.0, sw + 56.0, 48.0));
+
+    // account
+    let ax = w - 134.4 - 39.6;
+    let a = Rect::centered(ax, cy, 48.0, 48.0);
+    let ah = ui.button(id("me"), a);
+    ui.g.circle(ax, cy, 24.0, if ah.over { HILITE } else { RAISED });
+    ui.g.circle(ax, cy, 16.0, Color(0x535353, 1.0));
+    let who = app.lib.user.chars().next().unwrap_or('R').to_uppercase().to_string();
+    ui.g.text_mid(&who, 14.0, W::Bold, ax, cy, WHITE);
+    if ah.over {
+        let name = app.lib.user.clone();
+        ui.tip(id("me"), &name, a);
+    }
+    if ah.click {
+        app.acts.push(Act::Menu(ax - 172.0, 60.0, vec![("Log out".into(), "person", Act::Logout)]));
+    }
+    hot.push(a);
+
+    if app.drop_open && app.field.focus {
+        search_drop(app, ui, s);
+    }
+    hot
+}
+
+fn caret_at(ui: &mut Ui, s: &str, size: f32, x: f32) -> usize {
+    let mut best = (f32::MAX, 0);
+    for i in s.char_indices().map(|c| c.0).chain([s.len()]) {
+        let d = (ui.g.width(&s[..i], size, W::Regular) - x).abs();
+        if d < best.0 {
+            best = (d, i);
+        }
+    }
+    best.1
+}
+
+/// Draws an input's text with its selection and caret, scrolled so the caret stays in view. Returns the scroll.
+fn field_text(ui: &mut Ui, f: &Field, size: f32, x: f32, cy: f32, w: f32) -> f32 {
+    let caret = ui.g.width(&f.text[..f.caret], size, W::Regular);
+    let shift = (caret - w + 2.0).max(0.0);
+    ui.push(rect(x - 1.0, cy - size, w + 2.0, size * 2.0));
+    let (a, b) = f.selection();
+    if f.focus && a != b {
+        let (xa, xb) = (ui.g.width(&f.text[..a], size, W::Regular), ui.g.width(&f.text[..b], size, W::Regular));
+        ui.g.fill(rect(x - shift + xa, cy - 11.0, xb - xa, 22.0), Color(0x3d6bd6, 1.0));
+    }
+    ui.g.text(&f.text, size, W::Regular, x - shift, cy, 4000.0, WHITE);
+    if f.focus {
+        ui.g.fill(rect(x - shift + caret, cy - 10.0, 1.0, 20.0), WHITE);
+    }
+    ui.pop();
+    shift
+}
+
+/// One entry of the search dropdown: what it shows, and what choosing it does.
+struct Entry {
+    card: Option<Card>,
+    text: String,
+    act: Act,
+    explicit: bool,
+}
+
+fn drop_entries(app: &App) -> Vec<Entry> {
+    let q = app.field.text.trim().to_lowercase();
+    let open = |c: &Card| Act::Go(Route::Page(c.uri.clone()));
+    if q.is_empty() {
+        return app.set.searches.iter().map(|c| Entry { text: c.title.clone(), act: open(c), card: Some(c.clone()), explicit: false }).collect();
+    }
+    let mut out = vec![Entry { card: None, text: q.clone(), act: Act::Go(Route::Search(q.clone())), explicit: false }];
+    // the newest answer that fits what's typed, so results stay on screen while the next ones load
+    let best = app.found.get(&q).or_else(|| (1..q.len()).rev().filter(|i| q.is_char_boundary(*i)).find_map(|i| app.found.get(&q[..i])));
+    if let Some(f) = best {
+        let songs = f.tracks.iter().take(4).enumerate().map(|(i, t)| Entry {
+            text: t.title.clone(),
+            card: Some(Card { uri: t.uri.clone(), title: t.title.clone(), sub: format!("Song • {}", t.artist_line()), cover: t.cover.clone(), round: false }),
+            act: Act::PlayFrom { tracks: f.tracks.clone(), at: i, ctx: Named { name: q.clone(), uri: String::new() } },
+            explicit: t.explicit,
+        });
+        let card = |c: &Card, what: &str| Entry { text: c.title.clone(), act: open(c), card: Some(Card { sub: if c.round { what.into() } else { format!("{what} • {}", c.sub) }, ..c.clone() }), explicit: false };
+        out.extend(f.artists.iter().take(1).map(|c| card(c, "Artist")));
+        out.extend(songs);
+        out.extend(f.albums.iter().take(2).map(|c| card(c, "Album")));
+        out.extend(f.playlists.iter().take(1).map(|c| card(c, "Playlist")));
+    }
+    out
+}
+
+fn search_drop(app: &mut App, ui: &mut Ui, s: Rect) {
+    let entries = drop_entries(app);
+    let recent = app.field.text.trim().is_empty();
+    if entries.is_empty() {
+        if ui.i.keys.contains(&Key::Esc) || (ui.i.pressed && !s.has(ui.i.x, ui.i.y)) {
+            (app.drop_open, app.field.focus) = (false, false);
+        }
+        return;
+    }
+    let row = 59.0;
+    let head = if recent { 44.0 } else { 36.0 };
+    let foot = if recent { 60.0 } else { 8.0 };
+    let win_h = ui.g.size.1 as f32 / ui.g.scale;
+    let content = head + entries.len() as f32 * row + foot;
+    let r = rect(s.x, 60.0, s.w, content.min(win_h - BAR - 80.0));
+    ui.cover(r.grow(4.0));
+    ui.g.shadow(r, 8.0, 24.0, 16.0, 0.5);
+    ui.g.round(r, 8.0, HILITE);
+    ui.push(r);
+    let key = id("drop");
+    let y0 = r.y - ui.scroll(key, r, content);
+    if recent {
+        ui.g.text("Recent searches", 16.0, W::Bold, r.x + 16.0, y0 + 24.0, 300.0, WHITE);
+    } else {
+        ui.g.outline(rect(r.x + 12.0, y0 + 8.0, 20.0, 20.0), 3.0, 1.0, SUB);
+        ui.g.icon("up", rect(r.x + 16.0, y0 + 12.0, 12.0, 12.0), SUB);
+        ui.g.outline(rect(r.x + 40.0, y0 + 8.0, 20.0, 20.0), 3.0, 1.0, SUB);
+        ui.g.icon("down", rect(r.x + 44.0, y0 + 12.0, 12.0, 12.0), SUB);
+        ui.g.text("Navigate", 12.0, W::Regular, r.x + 68.0, y0 + 18.0, 100.0, SUB);
+        let sx = r.right() - 12.0 - ui.g.width("Search", 12.0, W::Regular);
+        ui.g.text("Search", 12.0, W::Regular, sx, y0 + 18.0, 80.0, SUB);
+        let ew = ui.g.width("Enter", 12.0, W::Regular) + 10.0;
+        ui.g.outline(rect(sx - ew - 8.0, y0 + 8.0, ew, 20.0), 3.0, 1.0, SUB);
+        ui.g.text("Enter", 12.0, W::Regular, sx - ew - 3.0, y0 + 18.0, 80.0, SUB);
+    }
+    for k in std::mem::take(&mut ui.i.keys) {
+        match k {
+            Key::Down => app.pick = (app.pick + 1).min(entries.len()),
+            Key::Up => app.pick = app.pick.saturating_sub(1),
+            Key::Enter => {
+                let q = app.field.text.trim().to_lowercase();
+                if app.pick > 0 {
+                    choose(app, &entries[(app.pick - 1).min(entries.len() - 1)]);
+                } else if !q.is_empty() {
+                    app.acts.push(Act::Go(Route::Search(q)));
+                }
+            }
+            Key::Esc => (app.drop_open, app.field.focus) = (false, false),
+            _ => {}
+        }
+    }
+    for (i, e) in entries.iter().enumerate() {
+        let rr = rect(r.x + 8.0, y0 + head + i as f32 * row, r.w - 16.0, row - 2.0);
+        if !ui.visible(rr) {
+            continue;
+        }
+        let forget = rect(rr.right() - 36.0, rr.y, 36.0, rr.h);
+        let x = recent && ui.over(rr);
+        let h = ui.button(id(("drop", i)), if x { rect(rr.x, rr.y, rr.w - 36.0, rr.h) } else { rr });
+        if h.over || x || app.pick == i + 1 {
+            ui.g.round(rr, 4.0, Color(0xffffff, 0.10));
+        }
+        let (px, cy) = (rr.x + 8.0, rr.cy());
+        if let Some(c) = &e.card {
+            ui.pic(&c.cover, rect(px, cy - 24.0, 48.0, 48.0), if c.round { 24.0 } else { 4.0 }, 1.0);
+            ui.g.text(&c.title, 16.0, W::Regular, px + 60.0, cy - 11.0, rr.w - 120.0, WHITE);
+            let mut sx = px + 60.0;
+            if e.explicit {
+                explicit(ui, sx, cy + 12.0);
+                sx += 20.0;
+            }
+            ui.g.text(&c.sub, 14.0, W::Regular, sx, cy + 12.0, rr.w - 130.0, SUB);
+            if x && ui.icon_btn(id(("forget", i)), "close", forget.cx(), cy, 14.0, SUB, "").click {
+                app.acts.push(Act::Forget(c.uri.clone()));
+            }
+        } else {
+            ui.g.circle(px + 24.0, cy, 24.0, Color(0x232323, 1.0));
+            ui.g.icon("search", Rect::centered(px + 24.0, cy, 24.0, 24.0), SUB);
+            ui.g.text(&e.text, 16.0, W::Regular, px + 60.0, cy, rr.w - 80.0, WHITE);
+        }
+        if h.over
+            && let Some(Act::Go(Route::Page(u))) = Some(&e.act)
+        {
+            app.fetch(u);
+        }
+        if h.click {
+            choose(app, e);
+        }
+    }
+    if recent {
+        let y = y0 + head + entries.len() as f32 * row + 28.0;
+        let w = ui.g.width("Clear recent searches", 14.0, W::Bold) + 32.0;
+        let b = rect(r.x + 16.0, y - 16.0, w, 32.0);
+        let h = ui.button(id("clear recents"), b);
+        ui.g.outline(b, 16.0, 1.0, if h.over { WHITE } else { Color(0x7c7c7c, 1.0) });
+        ui.g.text("Clear recent searches", 14.0, W::Bold, b.x + 16.0, y, 300.0, WHITE);
+        if h.click {
+            app.acts.push(Act::ClearSearches);
+        }
+    }
+    ui.scrollbar(key, r, content);
+    ui.pop();
+    ui.top = false;
+    // a click anywhere else closes it
+    if ui.i.pressed && !r.has(ui.i.x, ui.i.y) && !s.has(ui.i.x, ui.i.y) {
+        (app.drop_open, app.field.focus) = (false, false);
+    }
+}
+
+fn choose(app: &mut App, e: &Entry) {
+    if let (Some(c), Act::Go(_)) = (&e.card, &e.act) {
+        app.remember(c.clone());
+    }
+    app.acts.push(e.act.clone());
+    (app.drop_open, app.field.focus) = (false, false);
+}
+
+// ---------- the library ----------
+
+fn lib_items(app: &App, filter: u8, find: &str) -> Vec<LibItem> {
+    let q = find.trim().to_lowercase();
+    let mut v = vec![];
+    if filter <= 1 && !app.lib.items.is_empty() {
+        v.push(LibItem { uri: LIKED.into(), title: "Liked Songs".into(), kind: Kind::Liked, owner: songs(app.liked.len()), cover: String::new() });
+    }
+    v.extend(app.lib.items.iter().filter(|i| match filter {
+        1 => i.kind == Kind::Playlist,
+        2 => i.kind == Kind::Artist,
+        3 => i.kind == Kind::Album,
+        _ => true,
+    }).cloned());
+    v.retain(|i| q.is_empty() || i.title.to_lowercase().contains(&q) || i.owner.to_lowercase().contains(&q));
+    v
+}
+
+fn lib_cover(ui: &mut Ui, i: &LibItem, r: Rect, a: f32) {
+    if i.kind == Kind::Liked { liked_cover(ui, r) } else { ui.pic(&i.cover, r, if i.kind == Kind::Artist { r.w / 2.0 } else { 4.0 }, a) }
+}
+
+/// The Liked Songs tile: purple to mint, with a heart.
+fn liked_cover(ui: &mut Ui, r: Rect) {
+    ui.g.blend(r, 4.0, (r.x, r.y), (r.right(), r.bottom()), &[(0.0, Color(0x4a1ff0, 1.0)), (0.5, Color(0x7d6fe0, 1.0)), (1.0, Color(0xc0ecd7, 1.0))]);
+    let s = r.w * 0.42;
+    ui.g.icon("heart", Rect::centered(r.cx(), r.cy(), s, s), WHITE);
+}
+
+fn library(app: &mut App, ui: &mut Ui, r: Rect) {
+    ui.g.round(r, 8.0, BASE);
+    let open = r.w > 72.0;
+    let items = lib_items(app, app.lib_filter, &app.lib_find.text);
+    let active = match app.route() {
+        Route::Page(u) => u.clone(),
+        _ => String::new(),
+    };
+    let head = if open { 154.0 } else { 118.0 };
+    let list = rect(r.x, r.y + head, r.w, r.h - head);
+    if open {
+        let cy = r.y + 34.0;
+        let title = rect(r.x + 12.0, cy - 16.0, 130.0, 32.0);
+        let h = ui.button(id("lib fold"), title);
+        let t = ui.ease(id("lib fold"), if ui.over(rect(r.x, r.y, r.w, 64.0)) { 1.0 } else { 0.0 }, 16.0);
+        // the fold icon slides in and pushes the title aside, as Spotify does
+        ui.g.icon("panel_r", Rect::centered(r.x + 28.0 - 8.0 * (1.0 - t), cy, 16.0, 16.0), if h.over { WHITE } else { SUB }.a(t));
+        ui.g.text("Your Library", 16.0, W::Bold, r.x + 20.0 + 24.0 * t, cy, 140.0, WHITE);
+        if h.over {
+            ui.tip(id("lib fold"), "Collapse Your Library", title);
+        }
+        if h.click {
+            app.acts.push(Act::LibOpen);
+        }
+        let mut x = r.x + 16.0;
+        let labels = [(1u8, "Playlists"), (2, "Artists"), (3, "Albums")];
+        if app.lib_filter > 0 {
+            let c = rect(x, r.y + 65.6, 32.0, 32.0);
+            let h = ui.button(id("lib all"), c);
+            ui.g.circle(c.cx(), c.cy(), 16.0, Color(0xffffff, if h.over { 0.15 } else { 0.10 }));
+            ui.g.icon("close", Rect::centered(c.cx(), c.cy(), 12.0, 12.0), WHITE);
+            if h.click {
+                app.lib_filter = 0;
+            }
+            x += 40.0;
+        }
+        for (n, label) in labels {
+            if app.lib_filter == 0 || app.lib_filter == n {
+                let (h, w) = ui.chip(id(("lib chip", n)), label, x, r.y + 81.6, app.lib_filter == n, None, false);
+                if h.click {
+                    app.lib_filter = if app.lib_filter == n { 0 } else { n };
+                }
+                x += w + 8.0;
+            }
+        }
+        // search inside the library
+        let cy = r.y + 125.0;
+        let t = ui.ease(id("lib find open"), if app.lib_find.focus || !app.lib_find.text.is_empty() { 1.0 } else { 0.0 }, 18.0);
+        let full = r.w - 32.0 - 90.0;
+        let f = rect(r.x + 15.0, cy - 16.0, 32.0 + (full - 32.0) * t, 32.0);
+        let h = ui.button(id("lib find"), f);
+        if t > 0.0 || h.over {
+            ui.g.round(f, if t > 0.5 { 4.0 } else { 16.0 }, HILITE.a(t.max(if h.over { 0.8 } else { 0.0 })));
+        }
+        ui.g.icon("search", Rect::centered(f.x + 16.0, cy, 16.0, 16.0), if h.over { WHITE } else { SUB });
+        if t > 0.6 {
+            if app.lib_find.text.is_empty() {
+                ui.g.text("Search in Your Library", 14.0, W::Regular, f.x + 32.0, cy, f.w - 40.0, Color(0x8a8a8a, 1.0));
+            }
+            field_text(ui, &app.lib_find, 14.0, f.x + 32.0, cy, f.w - 40.0);
+        }
+        if ui.i.pressed {
+            app.lib_find.focus = h.over;
+            if h.over {
+                app.field.focus = false;
+            }
+        }
+        ui.g.text_right("Recents", 14.0, W::Regular, r.right() - 48.0, cy, SUB);
+        ui.g.icon("list", Rect::centered(r.right() - 32.0, cy, 16.0, 16.0), SUB);
+    } else {
+        if ui.icon_btn(id("lib open"), "library", r.cx(), r.y + 36.0, 24.0, SUB, "Open Your Library").click {
+            app.acts.push(Act::LibOpen);
+        }
+        ui.g.fill(rect(r.x + 12.0, r.y + 72.0, r.w - 24.0, 1.0), Color(0x2a2a2a, 1.0));
+    }
+    ui.push(list);
+    let key = id("library");
+    let content = items.len() as f32 * 64.0 + 8.0;
+    let y0 = list.y - ui.scroll(key, list, content);
+    for (i, it) in items.iter().enumerate() {
+        let rr = rect(r.x + if open { 8.0 } else { 4.0 }, y0 + i as f32 * 64.0, r.w - if open { 16.0 } else { 8.0 }, 64.0);
+        if !ui.visible(rr) {
+            continue;
+        }
+        let h = ui.button(id(("lib", &it.uri)), rr);
+        let on = it.uri == active;
+        let bg = if h.held { 0.04 } else { [0.0, 0.07, 0.10, 0.14][on as usize * 2 + h.over as usize] };
+        if bg > 0.0 {
+            ui.g.round(rr, 6.0, WHITE.a(bg));
+        }
+        let c = rect(if open { rr.x + 8.0 } else { rr.cx() - 24.0 }, rr.y + 8.0, 48.0, 48.0);
+        lib_cover(ui, it, c, 1.0);
+        let playing = app.p.ctx.uri == it.uri && app.p.cur.is_some();
+        if open {
+            let tx = c.right() + 12.0;
+            let tw = rr.right() - tx - if playing && app.p.playing { 32.0 } else { 8.0 };
+            ui.g.text(&it.title, 16.0, W::Regular, tx, rr.y + 21.0, tw, if playing { GREEN } else { WHITE });
+            let what = match it.kind {
+                Kind::Artist => "Artist".to_string(),
+                Kind::Album => format!("Album • {}", it.owner),
+                Kind::Liked | Kind::Playlist => format!("Playlist • {}", it.owner),
+            };
+            let mut sx = tx;
+            if it.kind == Kind::Liked {
+                ui.g.icon("pin", rect(tx, rr.y + 38.0, 12.0, 12.0), GREEN);
+                sx += 16.0;
+            }
+            ui.g.text(&what, 14.0, W::Regular, sx, rr.y + 44.5, tw - (sx - tx), SUB);
+            if playing && app.p.playing {
+                ui.g.icon("vol2", Rect::centered(rr.right() - 18.0, rr.cy(), 16.0, 16.0), GREEN);
+            }
+            if h.over {
+                ui.g.round(c, 4.0, BLACK.a(0.5));
+                let now = playing && app.p.playing;
+                ui.g.icon(if now { "pause" } else { "play" }, Rect::centered(c.cx(), c.cy(), 24.0, 24.0), WHITE);
+            }
+        } else if h.over {
+            ui.tip(id(("lib tip", i)), &it.title, rect(rr.x + 60.0, rr.y + 30.0, 48.0, 48.0));
+        }
+        if h.over {
+            app.fetch(&it.uri); // by the time it's clicked, it's there
+        }
+        if h.click {
+            app.acts.push(if open && c.has(ui.i.x, ui.i.y) { Act::PlayList(it.uri.clone()) } else { Act::Go(Route::Page(it.uri.clone())) });
+        }
+        if h.double {
+            app.acts.push(Act::PlayList(it.uri.clone()));
+        }
+    }
+    ui.scrollbar(key, list, content);
+    ui.pop();
+    ui.g.corners(r, 8.0, BLACK);
+}
+
+// ---------- the main page ----------
+
+fn main_view(app: &mut App, ui: &mut Ui, r: Rect) {
+    ui.g.round(r, 8.0, BASE);
+    ui.push(r);
+    match app.route().clone() {
+        Route::Home => home(app, ui, r),
+        Route::Browse => browse(app, ui, r),
+        Route::Search(q) => results(app, ui, r, &q),
+        Route::Shelf(u, i) => shelf_page(app, ui, r, &u, i),
+        Route::Page(u) => match app.pages.get(&u).cloned() {
+            Some(Page::List(l)) => list_page(app, ui, r, &l),
+            Some(Page::Artist(a)) => artist_page(app, ui, r, &a),
+            None => pending(app, ui, r, &u),
+        },
+        Route::Lyrics => {}
+    }
+    ui.pop();
+    ui.g.corners(r, 8.0, BLACK);
+}
+
+fn pad(w: f32) -> f32 {
+    (6.3 + 0.0172 * w).clamp(16.0, 32.0)
+}
+
+fn main_key(app: &App) -> u64 {
+    id(("main", app.here))
+}
+
+/// While a page nobody has opened before is on its way: its name and cover, which the library already knows.
+fn pending(app: &mut App, ui: &mut Ui, r: Rect, uri: &str) {
+    let Some(i) = lib_items(app, 0, "").into_iter().find(|i| i.uri == uri) else { return };
+    let l = List { uri: uri.into(), kind: i.kind, label: if i.kind == Kind::Album { "Album" } else { "Playlist" }.into(), title: i.title, owner: Named { name: i.owner, uri: String::new() }, cover: i.cover, ..Default::default() };
+    if i.kind != Kind::Artist {
+        list_page(app, ui, r, &l);
+    }
+}
+
+/// The big heading: as large as fits on one line, from 96 down to 32, then wrapped to two.
+fn heading(ui: &mut Ui, s: &str, x: f32, bottom: f32, w: f32) -> f32 {
+    for size in [96.0, 72.0, 48.0, 32.0] {
+        if ui.g.block(s, size, W::Black, 4000.0, 1).w <= w {
+            let t = ui.g.block(s, size, W::Black, w + 4.0, 1);
+            ui.g.draw_block(&t, x - size * 0.03, bottom - t.h, WHITE);
+            return t.h;
+        }
+    }
+    let t = ui.g.block(s, 32.0, W::Black, w, 2);
+    ui.g.draw_block(&t, x, bottom - t.h, WHITE);
+    t.h
+}
+
+fn tone(app: &App, cover: &str, kind: Kind) -> Color {
+    Color(if kind == Kind::Liked { 0x5038a0 } else { app.tints.get(cover).copied().unwrap_or(0x535353) }, 1.0)
+}
+
+fn list_page(app: &mut App, ui: &mut Ui, r: Rect, l: &List) {
+    let p = pad(r.w);
+    let cs = (0.247 * r.w - 20.5).clamp(128.0, 232.0);
+    let head = 48.0 + cs + p;
+    let rows_at = head + 96.0 + 57.0;
+    let content = rows_at + l.tracks.len() as f32 * 56.0 + 64.0;
+    let key = main_key(app);
+    let off = ui.scroll(key, r, content);
+    let y = r.y - off;
+    let tint = tone(app, &l.cover, l.kind);
+    let deep = tint.mix(BLACK, 0.62);
+    let playing = app.p.ctx.uri == l.uri && app.p.playing;
+
+    if off < head + 240.0 {
+        ui.g.gradient(rect(r.x, y, r.w, head), &[(0.0, tint), (1.0, tint.mix(BLACK, 0.42))]);
+        ui.g.gradient(rect(r.x, y + head, r.w, 173.0), &[(0.0, deep.mix(BASE, 0.3)), (1.0, BASE)]);
+        let c = rect(r.x + p, y + 48.0, cs, cs);
+        ui.g.shadow(c, 4.0, 60.0, 4.0, 0.5);
+        if l.kind == Kind::Liked { liked_cover(ui, c) } else { ui.pic(&l.cover, c, 4.0, 1.0) }
+        let tx = c.right() + p;
+        let tw = r.right() - p - tx;
+        // who, when, how many
+        let my = c.bottom() - 12.0;
+        let mut x = tx;
+        if !l.owner.name.is_empty() {
+            let (h, w) = ui.link(id("owner"), &l.owner.name, 14.0, W::Bold, x, my, tw * 0.6, WHITE);
+            if h.click && l.owner.uri.contains(":artist:") {
+                app.acts.push(Act::Go(Route::Page(l.owner.uri.clone())));
+            }
+            x += w;
+        }
+        let mut info = vec![];
+        if !l.year.is_empty() {
+            info.push(l.year.clone());
+        }
+        let n = l.total.max(l.tracks.len());
+        if n > 0 {
+            let ms: u64 = l.tracks.iter().map(|t| t.ms as u64).sum();
+            info.push(if l.tracks.len() == n { format!("{}, {}", songs(n), long_time(ms)) } else { songs(n) });
+        }
+        let mut s = info.join(" • ");
+        if !s.is_empty() && !l.owner.name.is_empty() {
+            s = format!(" • {s}");
+        }
+        ui.g.text(&s, 14.0, W::Regular, x, my, r.right() - p - x, WHITE.a(0.7));
+        let mut b = c.bottom() - 26.0;
+        if !l.desc.is_empty() && cs > 150.0 {
+            ui.g.text(&l.desc, 14.0, W::Regular, tx, b - 9.0, tw, WHITE.a(0.7));
+            b -= 26.0;
+        }
+        let hh = heading(ui, &l.title, tx, b, tw);
+        ui.g.text(&l.label, 14.0, W::Regular, tx, b - hh - 8.0, tw, WHITE);
+        actions(app, ui, r, y + head + 48.0, p, &l.uri, playing, &l.title);
+        ui.g.text_right("List", 14.0, W::Regular, r.right() - p - 32.0, y + head + 48.0, SUB);
+        ui.g.icon("list", Rect::centered(r.right() - p - 16.0, y + head + 48.0, 16.0, 16.0), SUB);
+    }
+
+    let row = rect(r.x + p, 0.0, r.w - 2.0 * p, 56.0);
+    let cols = Cols::new(row, l.kind != Kind::Album, l.kind != Kind::Album && r.w >= 860.0);
+    let first = ((off - rows_at) / 56.0).floor().max(0.0) as usize;
+    let count = (r.h / 56.0) as usize + 3;
+    let ctx = Named { name: l.title.clone(), uri: l.uri.clone() };
+    for i in first..(first + count).min(l.tracks.len()) {
+        let rr = rect(row.x, y + rows_at + i as f32 * 56.0, row.w, 56.0);
+        track_row(app, ui, rr, &cols, &l.tracks, i, i + 1, &ctx);
+    }
+    if l.tracks.is_empty() && l.total == 0 && l.kind != Kind::Album && app.pages.contains_key(&l.uri) {
+        ui.g.text("Songs you add will show up here", 16.0, W::Regular, r.x + p, y + rows_at + 28.0, row.w, SUB);
+    }
+
+    // past the header a bar with the name stays on top, and the column names stick under it
+    let stick = ((off - head + 64.0) / 40.0).clamp(0.0, 1.0);
+    let hy = (y + head + 96.0).max(r.y + 64.0);
+    if stick > 0.0 {
+        ui.g.fill(rect(r.x, r.y, r.w, 64.0), deep.mix(BASE, 0.2).a(stick));
+        if off > head + 20.0 {
+            sticky(app, ui, r, p, &l.uri, &l.title, playing);
+        }
+        if off > head + 32.0 {
+            ui.g.fill(rect(r.x, hy, r.w, 37.0), Color(0x1a1a1a, 1.0));
+        }
+    }
+    cols.header(ui, hy + 18.0);
+    ui.g.fill(rect(row.x, hy + 36.0, row.w, 1.0), Color(0xffffff, 0.10));
+    ui.scrollbar(key, rect(r.x, r.y + 64.0, r.w, r.h - 64.0), content - 64.0);
+}
+
+fn sticky(app: &mut App, ui: &mut Ui, r: Rect, p: f32, uri: &str, title: &str, playing: bool) {
+    if ui.play_btn(id("sticky play"), r.x + p + 24.0, r.y + 32.0, 48.0, playing, GREEN, 1.0).click {
+        app.acts.push(Act::PlayList(uri.into()));
+    }
+    ui.g.text(title, 24.0, W::Bold, r.x + p + 56.0, r.y + 32.0, r.w - 2.0 * p - 72.0, WHITE);
+}
+
+/// Play, shuffle and more, under a page's header.
+fn actions(app: &mut App, ui: &mut Ui, r: Rect, cy: f32, p: f32, uri: &str, playing: bool, name: &str) {
+    if ui.play_btn(id("page play"), r.x + p + 28.0, cy, 56.0, playing, GREEN, 1.0).click {
+        app.acts.push(Act::PlayList(uri.into()));
+    }
+    let x = r.x + p + 56.0 + p + 16.0;
+    let on = app.set.shuffle;
+    if ui.icon_btn(id("page shuffle"), "shuffle", x, cy, 32.0, if on { GREEN } else { SUB }, &format!("{} shuffle for {name}", if on { "Disable" } else { "Enable" })).click {
+        app.acts.push(Act::Shuffle);
+    }
+    if on {
+        ui.g.circle(x, cy + 22.0, 2.0, GREEN);
+    }
+    let x = x + 32.0 + p;
+    if ui.icon_btn(id("page more"), "dots", x, cy, 28.0, SUB, &format!("More options for {name}")).click {
+        app.acts.push(Act::Menu(x, cy + 20.0, vec![("Copy link".into(), "share", Act::Copy(web_link(uri)))]));
+    }
+}
+
+fn web_link(uri: &str) -> String {
+    uri.replacen("spotify:", "https://open.spotify.com/", 1).replace(':', "/")
+}
+
+/// Where the columns of a song list sit: number, title, album, date, time.
+struct Cols {
+    row: Rect,
+    title: (f32, f32),
+    album: Option<(f32, f32)>,
+    added: Option<(f32, f32)>,
+}
+
+impl Cols {
+    fn new(row: Rect, album: bool, added: bool) -> Cols {
+        let x = row.x + 48.0;
+        let free = row.right() - 16.0 - 120.0 - 16.0 - x;
+        match (album, added) {
+            (true, true) => {
+                let u = (free - 32.0) / 13.0;
+                Cols { row, title: (x, u * 6.0), album: Some((x + u * 6.0 + 16.0, u * 4.0)), added: Some((x + u * 10.0 + 32.0, u * 3.0)) }
+            }
+            (true, false) => {
+                let u = (free - 16.0) / 3.0;
+                Cols { row, title: (x, u * 2.0), album: Some((x + u * 2.0 + 16.0, u)), added: None }
+            }
+            _ => Cols { row, title: (x, free), album: None, added: None },
+        }
+    }
+
+    fn header(&self, ui: &mut Ui, cy: f32) {
+        ui.g.text_mid("#", 16.0, W::Regular, self.row.x + 25.0, cy, SUB);
+        ui.g.text("Title", 14.0, W::Regular, self.title.0, cy, 100.0, SUB);
+        if let Some((x, _)) = self.album {
+            ui.g.text("Album", 14.0, W::Regular, x, cy, 100.0, SUB);
+        }
+        if let Some((x, _)) = self.added {
+            ui.g.text("Date added", 14.0, W::Regular, x, cy, 100.0, SUB);
+        }
+        ui.g.icon("clock", Rect::centered(self.row.right() - 56.0, cy, 16.0, 16.0), SUB);
+    }
+}
+
+fn explicit(ui: &mut Ui, x: f32, cy: f32) {
+    ui.g.round(rect(x, cy - 8.0, 16.0, 16.0), 2.0, Color(0xffffff, 0.10));
+    ui.g.text_mid("E", 11.0, W::Bold, x + 8.0, cy, WHITE);
+}
+
+/// The little moving bars that mark the playing song.
+fn bars(ui: &mut Ui, cx: f32, cy: f32, on: bool) {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| (d.as_millis() % 100_000) as f32 / 1000.0);
+    for i in 0..4 {
+        let f = i as f32;
+        let h = if on { 4.0 + 9.0 * ((t * (5.0 + f * 1.7) + f * 1.9).sin() * 0.5 + 0.5) } else { 3.0 };
+        ui.g.fill(rect(cx - 7.0 + f * 4.0, cy + 7.0 - h, 2.5, h), GREEN);
+    }
+    if on {
+        ui.wake_in(1.0 / 30.0);
+    }
+}
+
+/// The artists of a song, each one its own link.
+fn artist_links(app: &mut App, ui: &mut Ui, key: u64, t: &Track, size: f32, x: f32, cy: f32, w: f32, c: Color) {
+    let end = x + w;
+    let mut x = x;
+    for (i, a) in t.artists.iter().enumerate() {
+        if i > 0 {
+            x += ui.g.text(", ", size, W::Regular, x, cy, 20.0, c);
+        }
+        if x >= end - 8.0 {
+            return;
+        }
+        let (h, w) = ui.link(id((key, i)), &a.name, size, W::Regular, x, cy, end - x, c);
+        if h.over {
+            app.fetch(&a.uri);
+        }
+        if h.click {
+            app.acts.push(Act::Go(Route::Page(a.uri.clone())));
+        }
+        x += w;
+    }
+}
+
+fn track_row(app: &mut App, ui: &mut Ui, r: Rect, cols: &Cols, tracks: &[Arc<Track>], i: usize, n: usize, ctx: &Named) {
+    let t = &tracks[i];
+    if !ui.visible(r) {
+        return;
+    }
+    let key = id(("row", &ctx.uri, i));
+    let h = ui.hit(key, r);
+    let cur = app.is_cur(&t.uri);
+    if h.over {
+        ui.g.round(r, 4.0, Color(0xffffff, 0.10));
+    }
+    let cy = r.cy();
+    let ix = r.x + 24.0;
+    let play = Act::PlayFrom { tracks: vec![], at: i, ctx: ctx.clone() };
+    let mut start = None;
+    if h.over {
+        let ph = ui.button(id((key, "play")), Rect::centered(ix, cy, 24.0, 32.0));
+        ui.g.icon(if cur && app.p.playing { "pause" } else { "play" }, Rect::centered(ix, cy, 16.0, 16.0), WHITE);
+        if ph.click {
+            start = Some(if cur { Act::Toggle } else { play.clone() });
+        }
+    } else if cur && app.p.playing {
+        bars(ui, ix, cy, true);
+    } else {
+        ui.g.text_mid(&n.to_string(), 16.0, W::Regular, ix, cy, if cur { GREEN } else { SUB });
+    }
+    let (mut x, w) = cols.title;
+    let end = x + w;
+    if cols.album.is_some() || ctx.uri.contains(":artist:") {
+        ui.pic(&t.cover, rect(x, cy - 20.0, 40.0, 40.0), 4.0, 1.0);
+        x += 52.0;
+    }
+    ui.g.text(&t.title, 16.0, W::Regular, x, cy - 10.0, end - x, if cur { GREEN } else { WHITE });
+    let mut ax = x;
+    if t.explicit {
+        explicit(ui, ax, cy + 11.5);
+        ax += 20.0;
+    }
+    let hc = if h.over { WHITE } else { SUB };
+    artist_links(app, ui, id((key, "a")), t, 14.0, ax, cy + 11.5, end - ax, hc);
+    if let Some((x, w)) = cols.album {
+        let (lh, _) = ui.link(id((key, "al")), &t.album.name, 14.0, W::Regular, x, cy, w, hc);
+        if lh.over {
+            app.fetch(&t.album.uri);
+        }
+        if lh.click {
+            app.acts.push(Act::Go(Route::Page(t.album.uri.clone())));
+        }
+    }
+    if let Some((x, w)) = cols.added {
+        ui.g.text(&date_added(t.added, app.now), 14.0, W::Regular, x, cy, w, SUB);
+    }
+    ui.g.text_right(&clock(t.ms), 14.0, W::Regular, r.right() - 45.0, cy, SUB);
+    let liked = app.liked.contains(&t.uri);
+    if (liked || h.over) && like_btn(ui, id((key, "like")), r.right() - 111.0, cy, 16.0, liked) {
+        app.acts.push(Act::Like(t.clone()));
+    }
+    if h.over && ui.icon_btn(id((key, "more")), "dots", r.right() - 25.0, cy, 20.0, SUB, "").click {
+        track_menu(app, t, ui.i.x - 180.0, ui.i.y + 8.0);
+    }
+    if h.right {
+        track_menu(app, t, ui.i.x, ui.i.y);
+    }
+    if h.double {
+        start = Some(play);
+    }
+    if let Some(a) = start {
+        app.acts.push(match a {
+            Act::PlayFrom { at, ctx, .. } => Act::PlayFrom { tracks: tracks.to_vec(), at, ctx },
+            a => a,
+        });
+    }
+}
+
+/// The green tick of a liked song, or the plus that adds it.
+fn like_btn(ui: &mut Ui, key: u64, cx: f32, cy: f32, size: f32, liked: bool) -> bool {
+    if liked {
+        let h = ui.icon_btn(key, "check_bg", cx, cy, size, GREEN, "Remove from Liked Songs");
+        ui.g.icon("check", Rect::centered(cx, cy, size, size), BLACK);
+        h.click
+    } else {
+        ui.icon_btn(key, "add", cx, cy, size, SUB, "Add to Liked Songs").click
+    }
+}
+
+fn track_menu(app: &mut App, t: &Arc<Track>, x: f32, y: f32) {
+    let liked = app.liked.contains(&t.uri);
+    let mut m = vec![
+        (if liked { "Remove from your Liked Songs" } else { "Save to your Liked Songs" }.to_string(), if liked { "close" } else { "add" }, Act::Like(t.clone())),
+        ("Add to queue".into(), "queue", Act::Queue(t.clone())),
+    ];
+    if let Some(a) = t.artists.first() {
+        m.push(("Go to artist".into(), "person", Act::Go(Route::Page(a.uri.clone()))));
+    }
+    m.push(("Go to album".into(), "note", Act::Go(Route::Page(t.album.uri.clone()))));
+    m.push(("Copy song link".into(), "share", Act::Copy(web_link(&t.uri))));
+    app.acts.push(Act::Menu(x, y, m));
+}
+
+// ---------- cards ----------
+
+/// How many cards fit across, and how wide each one is.
+fn card_grid(w: f32) -> (usize, f32) {
+    let n = ((w + 24.0) / (158.0 + 24.0)).floor().clamp(2.0, 9.0);
+    (n as usize, (w - 24.0 * (n - 1.0)) / n)
+}
+
+const CARD_TEXT: f32 = 84.0;
+
+fn card(app: &mut App, ui: &mut Ui, x: f32, y: f32, w: f32, c: &Card, slot: u64) {
+    let full = rect(x - 12.0, y - 12.0, w + 24.0, w + CARD_TEXT + 12.0);
+    if !ui.visible(full) {
+        return;
+    }
+    let key = id((slot, &c.uri));
+    let img = rect(x, y, w, w);
+    let radius = if c.round { w / 2.0 } else { 6.0 };
+    let t = ui.ease(key, if ui.over(full) { 1.0 } else { 0.0 }, 16.0);
+    let bw = 48.0;
+    let (bx, by) = (img.right() - 8.0 - bw / 2.0, img.bottom() - 8.0 - bw / 2.0 + 8.0 * (1.0 - t));
+    let on_play = t > 0.5 && Rect::centered(bx, by, bw, bw).has(ui.i.x, ui.i.y);
+    let h = ui.button(id((key, "card")), full);
+    if t > 0.0 {
+        ui.g.round(full, 6.0, Color(0xffffff, if h.held { 0.05 } else { 0.10 } * t));
+    }
+    ui.g.shadow(img, radius, 24.0, 8.0, 0.5);
+    ui.pic(&c.cover, img, radius, 1.0);
+    ui.g.text(&c.title, 16.0, W::Regular, x, y + w + 19.0, w, WHITE);
+    let sub = ui.g.block(&c.sub, 14.0, W::Regular, w, 2);
+    ui.g.draw_block(&sub, x, y + w + 33.0, SUB);
+    let playing = app.p.ctx.uri == c.uri && app.p.playing;
+    let a = if playing { 1.0 } else { t };
+    if a > 0.0 {
+        ui.g.shadow(Rect::centered(bx, by, bw, bw), bw / 2.0, 8.0, 8.0, 0.3 * a);
+        ui.play_btn(id((key, "play")), bx, by, bw, playing, GREEN, a);
+    }
+    if h.over {
+        app.fetch(&c.uri);
+    }
+    // the button lies on the card, so the card decides which of the two was meant
+    if ui.i.released && ui.over(full) && (h.click || on_play) {
+        app.acts.push(if on_play { Act::PlayList(c.uri.clone()) } else { Act::Go(Route::Page(c.uri.clone())) });
+    }
+}
+
+/// A titled row of cards. Returns its height.
+fn shelf(app: &mut App, ui: &mut Ui, x: f32, y: f32, w: f32, s: &Shelf, all: Option<Route>) -> f32 {
+    let (n, cw) = card_grid(w);
+    let height = 44.0 + cw + CARD_TEXT + 24.0;
+    if s.cards.is_empty() {
+        return 0.0;
+    }
+    if !ui.visible(rect(x, y, w, height)) {
+        return height;
+    }
+    ui.g.text(&s.title, 24.0, W::Bold, x, y + 14.0, w - 90.0, WHITE);
+    if let Some(r) = all
+        && s.cards.len() > n
+    {
+        let lw = ui.g.width("Show all", 14.0, W::Bold);
+        if ui.link(id(("all", &s.title)), "Show all", 14.0, W::Bold, x + w - lw, y + 17.0, 100.0, SUB).0.click {
+            app.acts.push(Act::Go(r));
+        }
+    }
+    let slot = id(&s.title);
+    for (i, c) in s.cards.iter().take(n).enumerate() {
+        card(app, ui, x + i as f32 * (cw + 24.0), y + 44.0, cw, c, slot);
+    }
+    height
+}
+
+fn shelf_page(app: &mut App, ui: &mut Ui, r: Rect, uri: &str, i: usize) {
+    let shelves = match app.pages.get(uri) {
+        Some(Page::Artist(a)) => a.shelves.clone(),
+        _ => home_shelves(app),
+    };
+    let Some(s) = shelves.get(i) else { return };
+    let p = pad(r.w);
+    let (n, cw) = card_grid(r.w - 2.0 * p);
+    let step = cw + CARD_TEXT + 24.0;
+    let content = 104.0 + s.cards.len().div_ceil(n) as f32 * step + 32.0;
+    let key = main_key(app);
+    let y = r.y - ui.scroll(key, r, content);
+    ui.g.text(&s.title, 32.0, W::Bold, r.x + p, y + 64.0, r.w - 2.0 * p, WHITE);
+    for (i, c) in s.cards.iter().enumerate() {
+        card(app, ui, r.x + p + (i % n) as f32 * (cw + 24.0), y + 104.0 + (i / n) as f32 * step, cw, c, 7);
+    }
+    ui.scrollbar(key, r, content);
+}
+
+// ---------- home ----------
+
+fn as_card(i: &LibItem) -> Card {
+    let sub = match i.kind {
+        Kind::Artist => "Artist".into(),
+        Kind::Playlist | Kind::Liked if i.owner == "Spotify" => "By Spotify".into(),
+        Kind::Playlist | Kind::Liked => format!("By {}", i.owner),
+        Kind::Album => i.owner.clone(),
+    };
+    Card { uri: i.uri.clone(), title: i.title.clone(), sub, cover: i.cover.clone(), round: i.kind == Kind::Artist }
+}
+
+fn home_shelves(app: &App) -> Vec<Shelf> {
+    let of = |f: &dyn Fn(&&LibItem) -> bool| app.lib.items.iter().filter(f).map(as_card).collect::<Vec<_>>();
+    let recent = app.set.recent.iter().filter_map(|u| app.lib.items.iter().find(|i| i.uri == *u)).map(as_card).collect();
+    let mut v = vec![
+        Shelf { title: format!("Made For {}", app.lib.user), cards: of(&|i| i.kind == Kind::Playlist && i.owner == "Spotify") },
+        Shelf { title: "Recently played".into(), cards: recent },
+        Shelf { title: "Your playlists".into(), cards: of(&|i| i.kind == Kind::Playlist && i.owner != "Spotify") },
+        Shelf { title: "Your artists".into(), cards: of(&|i| i.kind == Kind::Artist) },
+        Shelf { title: "Your albums".into(), cards: of(&|i| i.kind == Kind::Album) },
+    ];
+    v.retain(|s| !s.cards.is_empty());
+    v
+}
+
+fn home(app: &mut App, ui: &mut Ui, r: Rect) {
+    let p = (r.w * 0.042).clamp(16.0, 40.0);
+    let shelves = home_shelves(app);
+    let w = r.w - 2.0 * p;
+    // up to eight quick tiles: what was played last, then the rest of the library
+    let mut tiles = lib_items(app, 0, "");
+    tiles.sort_by_key(|t| app.set.recent.iter().position(|u| *u == t.uri).unwrap_or(usize::MAX));
+    tiles.truncate(8);
+    let cols = if w >= 900.0 { 4 } else { 2 };
+    let rows = tiles.len().div_ceil(cols);
+    let (_, cw) = card_grid(w);
+    let tiles_h = 24.0 + rows as f32 * 56.0 + 24.0;
+    let content = tiles_h + shelves.len() as f32 * (44.0 + cw + CARD_TEXT + 24.0) + 32.0;
+    let key = main_key(app);
+    let y = r.y - ui.scroll(key, r, content);
+    let tint = tiles.first().map_or(Color(0x535353, 1.0), |t| tone(app, &t.cover, t.kind));
+    ui.g.gradient(rect(r.x, y, r.w, 332.0), &[(0.0, tint.mix(BASE, 0.55)), (1.0, BASE)]);
+
+    let tw = (w - 8.0 * (cols - 1) as f32) / cols as f32;
+    for (i, t) in tiles.iter().enumerate() {
+        let tr = rect(r.x + p + (i % cols) as f32 * (tw + 8.0), y + 24.0 + (i / cols) as f32 * 56.0, tw, 48.0);
+        let k = id(("tile", i));
+        let hot = ui.over(tr);
+        let e = ui.ease(k, if hot { 1.0 } else { 0.0 }, 18.0);
+        let play = Rect::centered(tr.right() - 28.0, tr.cy(), 32.0, 32.0);
+        let on_play = play.has(ui.i.x, ui.i.y);
+        let h = ui.button(id((k, 1)), tr);
+        ui.g.round(tr, 4.0, Color(0xffffff, 0.07 + 0.10 * e));
+        lib_cover(ui, t, rect(tr.x, tr.y, 48.0, 48.0), 1.0);
+        let playing = app.p.ctx.uri == t.uri && app.p.playing;
+        ui.g.text(&t.title, 14.0, W::Bold, tr.x + 56.0, tr.cy(), tw - 64.0 - if hot || playing { 44.0 } else { 0.0 }, WHITE);
+        if e > 0.0 {
+            ui.play_btn(id((k, 2)), play.cx(), play.cy(), 32.0, playing, GREEN, e);
+        } else if playing {
+            bars(ui, play.cx(), play.cy(), true);
+        }
+        if h.over {
+            app.fetch(&t.uri);
+        }
+        if ui.i.released && hot && h.click | on_play {
+            app.acts.push(if on_play { Act::PlayList(t.uri.clone()) } else { Act::Go(Route::Page(t.uri.clone())) });
+        }
+    }
+    let mut sy = y + tiles_h;
+    for (i, s) in shelves.iter().enumerate() {
+        sy += shelf(app, ui, r.x + p, sy, w, s, Some(Route::Shelf(String::new(), i)));
+    }
+    ui.scrollbar(key, r, content);
+}
+
+// ---------- artist ----------
+
+fn artist_page(app: &mut App, ui: &mut Ui, r: Rect, a: &Artist) {
+    let p = pad(r.w);
+    let cs = (0.247 * r.w - 20.5).clamp(128.0, 232.0);
+    let head = 48.0 + cs + p;
+    let w = r.w - 2.0 * p;
+    let open = app.expanded.contains(&a.uri);
+    let n = if open { a.top.len() } else { a.top.len().min(5) };
+    let (_, cw) = card_grid(w);
+    let shelf_h = 44.0 + cw + CARD_TEXT + 24.0;
+    let pop_h = if a.top.is_empty() { 0.0 } else { 44.0 + n as f32 * 56.0 + 56.0 };
+    let about = if a.bio.is_empty() { 0.0 } else { 44.0 + 260.0 + 40.0 };
+    let content = head + 104.0 + pop_h + a.shelves.len() as f32 * shelf_h + about + 48.0;
+    let key = main_key(app);
+    let off = ui.scroll(key, r, content);
+    let y = r.y - off;
+    let tint = tone(app, &a.cover, Kind::Artist);
+    let deep = tint.mix(BLACK, 0.62);
+    let playing = app.p.ctx.uri == a.uri && app.p.playing;
+    ui.g.gradient(rect(r.x, y, r.w, head), &[(0.0, tint), (1.0, tint.mix(BLACK, 0.42))]);
+    ui.g.gradient(rect(r.x, y + head, r.w, 173.0), &[(0.0, deep.mix(BASE, 0.3)), (1.0, BASE)]);
+    let c = rect(r.x + p, y + 48.0, cs, cs);
+    ui.g.shadow(c, cs / 2.0, 60.0, 4.0, 0.5);
+    ui.pic(&a.cover, c, cs / 2.0, 1.0);
+    let tx = c.right() + p;
+    ui.g.text("Artist", 14.0, W::Regular, tx, c.bottom() - 14.0, 200.0, WHITE);
+    heading(ui, &a.name, tx, c.bottom() - 30.0, r.right() - p - tx);
+    actions(app, ui, r, y + head + 48.0, p, &a.uri, playing, &a.name);
+    let mut sy = y + head + 110.0;
+    if !a.top.is_empty() {
+        ui.g.text("Popular", 24.0, W::Bold, r.x + p, sy + 14.0, w, WHITE);
+        sy += 44.0;
+        let row = rect(r.x + p, 0.0, w, 56.0);
+        let cols = Cols::new(row, false, false);
+        let ctx = Named { name: a.name.clone(), uri: a.uri.clone() };
+        for i in 0..n {
+            track_row(app, ui, rect(row.x, sy, w, 56.0), &cols, &a.top, i, i + 1, &ctx);
+            sy += 56.0;
+        }
+        if a.top.len() > 5 {
+            let (h, _) = ui.link(id("see more"), if open { "Show less" } else { "See more" }, 14.0, W::Bold, r.x + p + 16.0, sy + 24.0, 200.0, SUB);
+            if h.click {
+                if !app.expanded.remove(&a.uri) {
+                    app.expanded.insert(a.uri.clone());
+                }
+            }
+        }
+        sy += 56.0;
+    }
+    for (i, s) in a.shelves.iter().enumerate() {
+        sy += shelf(app, ui, r.x + p, sy, w, s, Some(Route::Shelf(a.uri.clone(), i)));
+    }
+    if !a.bio.is_empty() {
+        ui.g.text("About", 24.0, W::Bold, r.x + p, sy + 14.0, w, WHITE);
+        let b = rect(r.x + p, sy + 44.0, w, 260.0);
+        ui.pic(&a.cover, b, 8.0, 0.45);
+        let t = ui.g.block(&a.bio, 16.0, W::Regular, (w - 64.0).min(640.0), 3);
+        ui.g.draw_block(&t, b.x + 32.0, b.bottom() - 32.0 - t.h, WHITE);
+    }
+    let stick = ((off - head + 64.0) / 40.0).clamp(0.0, 1.0);
+    if stick > 0.0 {
+        ui.g.fill(rect(r.x, r.y, r.w, 64.0), deep.mix(BASE, 0.2).a(stick));
+        if off > head + 20.0 {
+            sticky(app, ui, r, p, &a.uri, &a.name, playing);
+        }
+    }
+    ui.scrollbar(key, rect(r.x, r.y + 64.0, r.w, r.h - 64.0), content - 64.0);
+}
+
+// ---------- search ----------
+
+const GENRES: [(&str, u32); 16] = [
+    ("Pop", 0x148a08), ("Hip-Hop", 0xbc5900), ("Rock", 0xe91429), ("Dance/Electronic", 0x477d95), ("Indie", 0x608108), ("R&B", 0xdc148c), ("Latin", 0xe1118c), ("Metal", 0x777777),
+    ("Chill", 0xb06239), ("Workout", 0x777777), ("Party", 0x8c1932), ("Focus", 0x503750), ("Sleep", 0x1e3264), ("Jazz", 0xb02897), ("Classical", 0x7d4b32), ("Gaming", 0xe8115b),
+];
+
+fn browse(app: &mut App, ui: &mut Ui, r: Rect) {
+    let p = pad(r.w);
+    let w = r.w - 2.0 * p;
+    let n = ((w + 24.0) / (270.0 + 24.0)).floor().max(2.0);
+    let (cw, ch) = ((w - 24.0 * (n - 1.0)) / n, 161.7);
+    let content = 116.0 + (GENRES.len() as f32 / n).ceil() * (ch + 24.0) + 32.0;
+    let key = main_key(app);
+    let y = r.y - ui.scroll(key, r, content);
+    ui.g.text("Browse all", 24.0, W::Bold, r.x + p, y + 82.0, w, WHITE);
+    for (i, (name, c)) in GENRES.iter().enumerate() {
+        let (cx, cy) = (i % n as usize, i / n as usize);
+        let t = rect(r.x + p + cx as f32 * (cw + 24.0), y + 116.0 + cy as f32 * (ch + 24.0), cw, ch);
+        let h = ui.button(id(("genre", i)), t);
+        ui.g.round(t, 8.0, Color(*c, 1.0).mix(WHITE, if h.over { 0.06 } else { 0.0 }));
+        ui.g.text(name, 24.0, W::Bold, t.x + 16.0, t.y + 30.0, cw - 32.0, WHITE);
+        if h.click {
+            app.acts.push(Act::Go(Route::Search(name.to_lowercase())));
+        }
+    }
+    ui.scrollbar(key, r, content);
+}
+
+fn results(app: &mut App, ui: &mut Ui, r: Rect, q: &str) {
+    let p = pad(r.w);
+    let w = r.w - 2.0 * p;
+    let x = r.x + p;
+    let Some(f) = app.found.get(q).cloned() else { return };
+    let key = id((main_key(app), app.search_tab));
+    let shelves = [("Artists", 2u8, &f.artists), ("Albums", 3, &f.albums), ("Playlists", 4, &f.playlists)];
+    let (n, cw) = card_grid(w);
+    let step = 44.0 + cw + CARD_TEXT + 24.0;
+    let row = rect(x, 0.0, w, 56.0);
+    let ctx = Named { name: q.into(), uri: format!("search:{q}") };
+    let content = match app.search_tab {
+        0 => 108.0 + 300.0 + shelves.iter().filter(|s| !s.2.is_empty()).count() as f32 * step + 32.0,
+        1 => 64.0 + 44.0 + f.tracks.len() as f32 * 56.0 + 32.0,
+        t => 80.0 + shelves[t as usize - 2].2.len().div_ceil(n) as f32 * (cw + CARD_TEXT + 24.0) + 32.0,
+    };
+    let y = r.y - ui.scroll(key, r, content);
+    let none = f.tracks.is_empty() && shelves.iter().all(|s| s.2.is_empty());
+    if none {
+        ui.g.text_mid(&format!("No results found for \"{q}\""), 24.0, W::Bold, r.cx(), r.y + 200.0, WHITE);
+        ui.g.text_mid("Check the spelling, or try fewer or different words.", 16.0, W::Regular, r.cx(), r.y + 236.0, WHITE);
+        return;
+    }
+    match app.search_tab {
+        0 => {
+            let sy = y + 100.0;
+            let half = (w - 24.0) / 2.0;
+            // the artist leads when the search is their name, otherwise the first song does
+            let lead = f.artists.iter().find(|a| a.title.to_lowercase() == q).or(if f.tracks.is_empty() { f.artists.first() } else { None }).cloned();
+            ui.g.text("Top result", 24.0, W::Bold, x, sy + 14.0, half, WHITE);
+            let b = rect(x, sy + 44.0, half, 226.0);
+            let hot = ui.over(b);
+            let t = ui.ease(id("top"), if hot { 1.0 } else { 0.0 }, 16.0);
+            let h = ui.button(id("top hit"), b);
+            ui.g.round(b, 8.0, Color(0x181818, 1.0).mix(Color(0x282828, 1.0), t));
+            let c = rect(b.x + 20.0, b.y + 20.0, 92.0, 92.0);
+            let (title, sub, cover, round, act, play) = match (&lead, f.tracks.first()) {
+                (Some(a), _) => (a.title.clone(), "Artist".to_string(), a.cover.clone(), true, Act::Go(Route::Page(a.uri.clone())), Act::PlayList(a.uri.clone())),
+                (None, Some(t)) => {
+                    let p = Act::PlayFrom { tracks: f.tracks.clone(), at: 0, ctx: ctx.clone() };
+                    (t.title.clone(), format!("Song • {}", t.artist_line()), t.cover.clone(), false, Act::Go(Route::Page(t.album.uri.clone())), p)
+                }
+                _ => return,
+            };
+            let rad = if round { 46.0 } else { 4.0 };
+            ui.g.shadow(c, rad, 24.0, 8.0, 0.5);
+            ui.pic(&cover, c, rad, 1.0);
+            ui.g.text(&title, 32.0, W::Bold, c.x, b.y + 153.0, half - 40.0, WHITE);
+            ui.g.text(&sub, 14.0, W::Regular, c.x, b.y + 183.0, half - 110.0, SUB);
+            let pb = Rect::centered(b.right() - 44.0, b.bottom() - 44.0 + 8.0 * (1.0 - t), 48.0, 48.0);
+            if t > 0.0 {
+                ui.play_btn(id("top play"), pb.cx(), pb.cy(), 48.0, false, GREEN, t);
+            }
+            if hot && ui.i.released {
+                if pb.has(ui.i.x, ui.i.y) { app.acts.push(play) } else if h.click { app.acts.push(act) }
+            }
+            let sx = x + half + 24.0;
+            if ui.link(id("songs"), "Songs", 24.0, W::Bold, sx, sy + 14.0, half, WHITE).0.click {
+                app.search_tab = 1;
+            }
+            for (i, t) in f.tracks.iter().take(4).enumerate() {
+                small_row(app, ui, rect(sx, sy + 44.0 + i as f32 * 56.0, half, 56.0), &f.tracks, i, t, &ctx);
+            }
+            let mut sy = sy + 300.0;
+            for (name, _, cards) in shelves {
+                sy += shelf(app, ui, x, sy, w, &Shelf { title: name.into(), cards: cards.clone() }, None);
+            }
+        }
+        1 => {
+            let cols = Cols::new(row, true, false);
+            for i in 0..f.tracks.len() {
+                track_row(app, ui, rect(x, y + 108.0 + i as f32 * 56.0, w, 56.0), &cols, &f.tracks, i, i + 1, &ctx);
+            }
+            cols.header(ui, y + 82.0);
+            ui.g.fill(rect(x, y + 100.0, w, 1.0), Color(0xffffff, 0.10));
+        }
+        t => {
+            for (i, c) in shelves[t as usize - 2].2.iter().enumerate() {
+                card(app, ui, x + (i % n) as f32 * (cw + 24.0), y + 80.0 + (i / n) as f32 * (cw + CARD_TEXT + 24.0), cw, c, 9);
+            }
+        }
+    }
+    // the filters stay put while the results scroll under them
+    ui.g.fill(rect(r.x, r.y, r.w, 64.0), BASE);
+    let mut cx = x;
+    for (i, label) in ["All", "Songs", "Artists", "Albums", "Playlists"].into_iter().enumerate() {
+        let (h, w) = ui.chip(id(("tab", i)), label, cx, r.y + 32.0, app.search_tab == i as u8, None, false);
+        if h.click {
+            app.search_tab = i as u8;
+        }
+        cx += w + 8.0;
+    }
+    ui.scrollbar(key, rect(r.x, r.y + 64.0, r.w, r.h - 64.0), content - 64.0);
+}
+
+/// A compact song row: cover with a play button on it, title, artists, time.
+fn small_row(app: &mut App, ui: &mut Ui, r: Rect, tracks: &[Arc<Track>], i: usize, t: &Arc<Track>, ctx: &Named) {
+    let key = id(("small", &ctx.uri, i));
+    let h = ui.hit(key, r);
+    let cur = app.is_cur(&t.uri);
+    if h.over {
+        ui.g.round(r, 4.0, Color(0xffffff, 0.10));
+    }
+    let c = rect(r.x + 8.0, r.y + 8.0, 40.0, 40.0);
+    ui.pic(&t.cover, c, 4.0, 1.0);
+    let mut go = h.double;
+    if h.over {
+        ui.g.round(c, 4.0, BLACK.a(0.5));
+        ui.g.icon(if cur && app.p.playing { "pause" } else { "play" }, Rect::centered(c.cx(), c.cy(), 16.0, 16.0), WHITE);
+        go |= ui.button(id((key, "p")), c).click;
+    }
+    let w = r.w - 60.0 - 110.0;
+    ui.g.text(&t.title, 16.0, W::Regular, r.x + 60.0, r.cy() - 10.0, w, if cur { GREEN } else { WHITE });
+    let mut x = r.x + 60.0;
+    if t.explicit {
+        explicit(ui, x, r.cy() + 11.5);
+        x += 20.0;
+    }
+    artist_links(app, ui, id((key, "a")), t, 14.0, x, r.cy() + 11.5, r.x + 60.0 + w - x, if h.over { WHITE } else { SUB });
+    ui.g.text_right(&clock(t.ms), 14.0, W::Regular, r.right() - 45.0, r.cy(), SUB);
+    let liked = app.liked.contains(&t.uri);
+    if (liked || h.over) && like_btn(ui, id((key, "l")), r.right() - 104.0, r.cy(), 16.0, liked) {
+        app.acts.push(Act::Like(t.clone()));
+    }
+    if (h.over && ui.icon_btn(id((key, "m")), "dots", r.right() - 25.0, r.cy(), 20.0, SUB, "").click) || h.right {
+        track_menu(app, t, ui.i.x, ui.i.y);
+    }
+    if go {
+        app.acts.push(if cur { Act::Toggle } else { Act::PlayFrom { tracks: tracks.to_vec(), at: i, ctx: ctx.clone() } });
+    }
+}
+
+// ---------- the right side ----------
+
+fn now_playing(app: &mut App, ui: &mut Ui, r: Rect) {
+    ui.g.round(r, 8.0, BASE);
+    let Some(t) = app.p.cur.clone() else {
+        ui.g.text_mid("Play a song to see it here", 16.0, W::Bold, r.cx(), r.cy(), SUB);
+        return;
+    };
+    ui.push(r);
+    let key = id("now");
+    let cw = r.w - 32.0;
+    let lines = app.lyrics.get(&t.uri).filter(|l| !l.is_empty()).cloned();
+    let next = app.p.queue.front().cloned().or_else(|| app.p.upcoming(1).first().map(|x| x.1.clone()));
+    let content = 64.0 + cw + 84.0 + if lines.is_some() { 276.0 } else { 0.0 } + if next.is_some() { 140.0 } else { 0.0 } + 16.0;
+    let y = r.y - ui.scroll(key, r, content);
+    let x = r.x + 16.0;
+    let name = if app.p.ctx.name.is_empty() { t.album.name.clone() } else { app.p.ctx.name.clone() };
+    let e = ui.ease(id("now head"), if ui.over(rect(r.x, r.y, r.w, 64.0)) { 1.0 } else { 0.0 }, 16.0);
+    if e > 0.0 && ui.icon_btn(id("hide now"), "panel", x + 8.0, y + 32.0, 16.0, SUB.a(e), "Hide Now Playing view").click {
+        app.acts.push(Act::Right(1));
+    }
+    let (h, _) = ui.link(id("now ctx"), &name, 16.0, W::Bold, x + 24.0 * e, y + 32.0, cw - 40.0, WHITE);
+    if h.click && app.p.ctx.uri.starts_with("spotify:") {
+        app.acts.push(Act::Go(Route::Page(app.p.ctx.uri.clone())));
+    }
+    let c = rect(x, y + 64.0, cw, cw);
+    ui.g.shadow(c, 8.0, 24.0, 8.0, 0.5);
+    ui.pic(&t.cover, c, 8.0, 1.0);
+    let ty = c.bottom() + 30.0;
+    let (h, _) = ui.link(id("now title"), &t.title, 24.0, W::Bold, x, ty, cw - 40.0, WHITE);
+    if h.click {
+        app.acts.push(Act::Go(Route::Page(t.album.uri.clone())));
+    }
+    artist_links(app, ui, id("now artists"), &t, 16.0, x, ty + 26.0, cw - 40.0, SUB);
+    let liked = app.liked.contains(&t.uri);
+    if like_btn(ui, id("now like"), r.right() - 28.0, ty + 12.0, 22.0, liked) {
+        app.acts.push(Act::Like(t.clone()));
+    }
+    let mut cy = c.bottom() + 84.0;
+    if let Some(l) = lines {
+        let b = rect(x, cy, cw, 260.0);
+        let bg = tone(app, &t.cover, Kind::Playlist).mix(BLACK, 0.25);
+        ui.g.round(b, 8.0, bg);
+        ui.g.text("Lyrics preview", 16.0, W::Bold, x + 16.0, cy + 28.0, 200.0, WHITE);
+        let pos = app.p.pos();
+        let at = l.iter().rposition(|x| x.0 <= pos).unwrap_or(0);
+        wake_for_line(app, ui, &l);
+        ui.push(rect(b.x, b.y + 48.0, b.w, 150.0));
+        let mut ly = cy + 56.0;
+        for (i, (_, s)) in l.iter().enumerate().skip(at.saturating_sub(1)).take(6) {
+            let tb = ui.g.block(s, 20.0, W::Bold, cw - 32.0, 0);
+            ui.g.draw_block(&tb, x + 16.0, ly, if i <= at { WHITE } else { BLACK.a(0.7) });
+            ly += tb.h + 8.0;
+        }
+        ui.pop();
+        if ui.chip(id("show lyrics"), "Show lyrics", x + 16.0, cy + 226.0, true, None, true).0.click {
+            app.acts.push(Act::Go(Route::Lyrics));
+        }
+        cy += 276.0;
+    }
+    if let Some(n) = next {
+        let b = rect(x, cy, cw, 124.0);
+        ui.g.round(b, 8.0, RAISED);
+        ui.g.text("Next in queue", 16.0, W::Bold, x + 16.0, cy + 28.0, 200.0, WHITE);
+        let lw = ui.g.width("Open queue", 14.0, W::Bold);
+        if ui.link(id("open queue"), "Open queue", 14.0, W::Bold, b.right() - 16.0 - lw, cy + 28.0, 120.0, SUB).0.click {
+            app.acts.push(Act::Right(2));
+        }
+        let rr = rect(b.x + 8.0, cy + 52.0, b.w - 16.0, 64.0);
+        let h = ui.button(id("next row"), rr);
+        if h.over {
+            ui.g.round(rr, 4.0, Color(0xffffff, 0.10));
+        }
+        ui.pic(&n.cover, rect(rr.x + 8.0, rr.y + 8.0, 48.0, 48.0), 4.0, 1.0);
+        ui.g.text(&n.title, 16.0, W::Regular, rr.x + 68.0, rr.cy() - 10.0, rr.w - 80.0, WHITE);
+        ui.g.text(&n.artist_line(), 14.0, W::Regular, rr.x + 68.0, rr.cy() + 12.0, rr.w - 80.0, SUB);
+        if h.click {
+            app.acts.push(Act::Next);
+        }
+    }
+    ui.scrollbar(key, r, content);
+    ui.pop();
+    ui.g.corners(r, 8.0, BLACK);
+}
+
+fn queue(app: &mut App, ui: &mut Ui, r: Rect) {
+    ui.g.round(r, 8.0, BASE);
+    let x = r.x + 16.0;
+    ui.g.text("Queue", 16.0, W::Bold, x, r.y + 32.0, 200.0, WHITE);
+    if ui.icon_btn(id("close queue"), "close", r.right() - 28.0, r.y + 32.0, 16.0, SUB, "Close").click {
+        app.acts.push(Act::Right(2));
+    }
+    let view = rect(r.x, r.y + 64.0, r.w, r.h - 64.0);
+    ui.push(view);
+    let up = app.p.upcoming(60);
+    let hand: Vec<_> = app.p.queue.iter().cloned().collect();
+    let content = 40.0 + 72.0 + if hand.is_empty() { 0.0 } else { 40.0 + hand.len() as f32 * 64.0 + 8.0 } + 40.0 + up.len() as f32 * 64.0 + 16.0;
+    let key = id("queue");
+    let mut y = view.y - ui.scroll(key, view, content);
+    let row = |app: &mut App, ui: &mut Ui, y: f32, t: &Arc<Track>, k: u64, act: Act, drop: Option<Act>| {
+        let rr = rect(r.x + 8.0, y, r.w - 16.0, 64.0);
+        if !ui.visible(rr) {
+            return;
+        }
+        let h = ui.hit(k, rr);
+        if h.over {
+            ui.g.round(rr, 4.0, Color(0xffffff, 0.10));
+        }
+        let c = rect(rr.x + 8.0, rr.y + 8.0, 48.0, 48.0);
+        ui.pic(&t.cover, c, 4.0, 1.0);
+        if h.over {
+            ui.g.round(c, 4.0, BLACK.a(0.5));
+            ui.g.icon("play", Rect::centered(c.cx(), c.cy(), 20.0, 20.0), WHITE);
+        }
+        let green = app.is_cur(&t.uri) && matches!(act, Act::Toggle);
+        ui.g.text(&t.title, 16.0, W::Regular, rr.x + 68.0, rr.cy() - 10.0, rr.w - 110.0, if green { GREEN } else { WHITE });
+        ui.g.text(&t.artist_line(), 14.0, W::Regular, rr.x + 68.0, rr.cy() + 12.0, rr.w - 110.0, SUB);
+        if let Some(d) = drop
+            && h.over
+            && ui.icon_btn(id((k, "x")), "close", rr.right() - 24.0, rr.cy(), 14.0, SUB, "Remove").click
+        {
+            return app.acts.push(d);
+        }
+        if h.double || (h.click && c.has(ui.i.x, ui.i.y)) {
+            app.acts.push(act);
+        }
+        if h.right {
+            track_menu(app, t, ui.i.x, ui.i.y);
+        }
+    };
+    ui.g.text("Now playing", 16.0, W::Bold, x, y + 16.0, 300.0, WHITE);
+    y += 36.0;
+    if let Some(t) = app.p.cur.clone() {
+        row(app, ui, y, &t, id("q now"), Act::Toggle, None);
+    }
+    y += 76.0;
+    if !hand.is_empty() {
+        ui.g.text("Next in queue", 16.0, W::Bold, x, y + 16.0, 300.0, WHITE);
+        y += 40.0;
+        for (i, t) in hand.iter().enumerate() {
+            row(app, ui, y, t, id(("q hand", i)), Act::Next, Some(Act::Unqueue(i)));
+            y += 64.0;
+        }
+        y += 8.0;
+    }
+    if !up.is_empty() {
+        let from = app.p.ctx.name.clone();
+        ui.g.text(&format!("Next from: {from}"), 16.0, W::Bold, x, y + 16.0, r.w - 32.0, WHITE);
+        y += 40.0;
+        for (i, t) in &up {
+            row(app, ui, y, t, id(("q up", i)), Act::JumpQueue(*i), None);
+            y += 64.0;
+        }
+    }
+    ui.scrollbar(key, view, content);
+    ui.pop();
+    ui.g.corners(r, 8.0, BLACK);
+}
+
+// ---------- lyrics ----------
+
+/// The next line lights up exactly when it is sung.
+fn wake_for_line(app: &App, ui: &mut Ui, l: &[(u32, String)]) {
+    let pos = app.p.pos();
+    if app.p.playing
+        && let Some(n) = l.iter().find(|x| x.0 > pos)
+    {
+        ui.wake_in((n.0 - pos) as f32 / 1000.0);
+    }
+}
+
+fn lyrics_page(app: &mut App, ui: &mut Ui, r: Rect) {
+    let Some(t) = app.p.cur.clone() else {
+        ui.g.round(r, 8.0, BASE);
+        return;
+    };
+    let bg = tone(app, &t.cover, Kind::Playlist).mix(BLACK, 0.25);
+    ui.g.round(r, 8.0, bg);
+    let w = (r.w - 96.0).min(900.0);
+    let Some(l) = app.lyrics.get(&t.uri).cloned() else { return };
+    if l.is_empty() {
+        ui.g.text_mid("Looks like we don't have the lyrics for this song.", 24.0, W::Bold, r.cx(), r.cy(), WHITE);
+        return;
+    }
+    ui.push(r);
+    let pos = app.p.pos();
+    let at = l.iter().rposition(|x| x.0 <= pos);
+    wake_for_line(app, ui, &l);
+    let mut ys = vec![0.0];
+    for (_, s) in &l {
+        let h = ui.g.block(s, 32.0, W::Bold, w, 0).h;
+        ys.push(ys.last().unwrap() + h + 14.0);
+    }
+    // the sung line glides to just above the middle
+    let key = id(("lyrics", &t.uri));
+    let goal = at.map_or(0.0, |i| (ys[i] - r.h * 0.22).max(0.0));
+    let off = ui.ease(id((key, "at")), goal, 7.0);
+    for (i, (ms, s)) in l.iter().enumerate() {
+        let y = r.y + 80.0 + ys[i] - off;
+        let tb = ui.g.block(s, 32.0, W::Bold, w, 0);
+        let lr = rect(r.x + 48.0, y, tb.w, tb.h);
+        if !ui.visible(lr) {
+            continue;
+        }
+        let h = ui.button(id((key, i)), lr);
+        let past = at.is_some_and(|a| i < a);
+        let c = if at == Some(i) || h.over { WHITE } else if past { WHITE.a(0.55) } else { BLACK.a(0.75) };
+        ui.g.draw_block(&tb, lr.x, y, c);
+        if h.click {
+            app.acts.push(Act::Seek(*ms));
+        }
+    }
+    ui.pop();
+    ui.g.corners(r, 8.0, BLACK);
+}
+
+// ---------- the player at the bottom ----------
+
+fn bar(app: &mut App, ui: &mut Ui, r: Rect) {
+    let mid = r.w / 2.0;
+    let has = app.p.cur.is_some();
+    if let Some(t) = app.p.cur.clone() {
+        let c = rect(16.0, r.y + 16.0, 56.0, 56.0);
+        let h = ui.button(id("bar cover"), c);
+        ui.pic(&t.cover, c, 4.0, 1.0);
+        if h.click {
+            app.acts.push(Act::Right(1));
+        }
+        let maxw = (r.w * 0.3 - 88.0 - 40.0).max(60.0);
+        let (th, tw) = ui.link(id("bar title"), &t.title, 14.0, W::Regular, 88.0, c.cy() - 9.0, maxw, WHITE);
+        if th.click {
+            app.acts.push(Act::Go(Route::Page(t.album.uri.clone())));
+        }
+        artist_links(app, ui, id("bar artists"), &t, 12.0, 88.0, c.cy() + 9.5, maxw, SUB);
+        let aw = ui.g.width(&t.artist_line(), 12.0, W::Regular).min(maxw);
+        let liked = app.liked.contains(&t.uri);
+        if like_btn(ui, id("bar like"), 88.0 + tw.max(aw) + 28.0, c.cy(), 16.0, liked) {
+            app.acts.push(Act::Like(t.clone()));
+        }
+    }
+    let cy = r.y + 32.0;
+    let dim = Color(0x4d4d4d, 1.0);
+    let base = if has { SUB } else { dim };
+    let sh = app.set.shuffle;
+    if ui.icon_btn(id("shuffle"), "shuffle", mid - 88.0, cy, 16.0, if sh { GREEN } else { base }, if sh { "Disable shuffle" } else { "Enable shuffle" }).click {
+        app.acts.push(Act::Shuffle);
+    }
+    if ui.icon_btn(id("prev"), "prev", mid - 48.0, cy, 16.0, base, "Previous").click && has {
+        app.acts.push(Act::Prev);
+    }
+    let ph = ui.play_btn(id("play"), mid, cy, 32.0, app.p.playing, if has { WHITE } else { dim }, 1.0);
+    if ph.over {
+        ui.tip(id("play"), if app.p.playing { "Pause" } else { "Play" }, Rect::centered(mid, cy, 32.0, 32.0));
+    }
+    if ph.click && has {
+        app.acts.push(Act::Toggle);
+    }
+    if ui.icon_btn(id("next"), "next", mid + 48.0, cy, 16.0, base, "Next").click && has {
+        app.acts.push(Act::Next);
+    }
+    let rp = app.set.repeat;
+    let tip = ["Enable repeat", "Enable repeat one", "Disable repeat"][rp as usize % 3];
+    if ui.icon_btn(id("repeat"), if rp == 2 { "repeat1" } else { "repeat" }, mid + 88.0, cy, 16.0, if rp > 0 { GREEN } else { base }, tip).click {
+        app.acts.push(Act::Repeat);
+    }
+    for (on, x) in [(sh, mid - 88.0), (rp > 0, mid + 88.0)] {
+        if on {
+            ui.g.circle(x, cy + 14.0, 2.0, GREEN);
+        }
+    }
+
+    if app.p.playing {
+        ui.wake_in(0.25);
+    }
+
+    // progress
+    let pw = (r.w * 0.4 - 123.0).clamp(120.0, 626.0);
+    let track = rect(mid - pw / 2.0, r.y + 62.4, pw, 4.0);
+    let (pos, len) = (app.p.pos(), app.p.cur.as_ref().map_or(0, |t| t.ms));
+    let (hot, drag) = if has { ui.slide(id("seek"), track, 8.0) } else { (false, None) };
+    let f = drag.unwrap_or(if len > 0 { pos as f32 / len as f32 } else { 0.0 });
+    slider(ui, track, f, hot);
+    let shown = drag.map_or(pos, |d| (d * len as f32) as u32);
+    if has {
+        ui.g.text_right(&clock(shown), 12.0, W::Regular, track.x - 9.0, track.cy(), SUB);
+        ui.g.text(&clock(len), 12.0, W::Regular, track.right() + 9.0, track.cy(), 60.0, SUB);
+    }
+    if let Some(d) = drag
+        && ui.i.released
+    {
+        app.acts.push(Act::Seek((d * len as f32) as u32));
+    }
+
+    // the right side
+    let cy = r.y + 44.0;
+    let on_ly = *app.route() == Route::Lyrics;
+    let btn = |app: &mut App, ui: &mut Ui, name: &'static str, x: f32, on: bool, tip: &str, act: Act| {
+        if ui.icon_btn(id(("bar", name)), name, r.w - x, cy, 16.0, if on { GREEN } else { SUB }, tip).click {
+            app.acts.push(act);
+        }
+        if on {
+            ui.g.circle(r.w - x, cy + 14.0, 2.0, GREEN);
+        }
+    };
+    btn(app, ui, "mic", 253.0, on_ly, "Lyrics", if on_ly { Act::Back } else { Act::Go(Route::Lyrics) });
+    btn(app, ui, "queue", 220.5, app.set.right == 2, "Queue", Act::Right(2));
+    let v = app.set.volume;
+    let vi = if v <= 0.0 { "vol0" } else if v < 0.5 { "vol1" } else { "vol2" };
+    btn(app, ui, vi, 189.0, false, if v <= 0.0 { "Unmute" } else { "Mute" }, Act::Mute);
+    btn(app, ui, "panel", 56.0, app.set.right == 1, "Now playing view", Act::Right(1));
+    btn(app, ui, "full", 23.5, app.full, if app.full { "Exit full screen" } else { "Enter full screen" }, Act::Full);
+    let vol = rect(r.w - 172.0, cy - 2.0, 93.0, 4.0);
+    let (hot, drag) = ui.slide(id("vol"), vol, 12.0);
+    if let Some(d) = drag
+        && (d != v || ui.i.released)
+    {
+        app.acts.push(Act::Volume(d));
+    }
+    let wheel = ui.over(rect(vol.x - 24.0, r.y, vol.w + 40.0, r.h)).then(|| std::mem::take(&mut ui.i.wheel)).unwrap_or(0.0);
+    if wheel != 0.0 {
+        app.acts.push(Act::Volume((v + wheel * 0.05).clamp(0.0, 1.0)));
+    }
+    slider(ui, vol, drag.unwrap_or(v), hot);
+}
+
+fn slider(ui: &mut Ui, r: Rect, f: f32, hot: bool) {
+    ui.g.round(r, 2.0, Color(0x4d4d4d, 1.0));
+    if f > 0.0 {
+        ui.g.round(rect(r.x, r.y, (r.w * f).max(4.0), r.h), 2.0, if hot { GREEN } else { WHITE });
+    }
+    if hot {
+        ui.g.circle(r.x + r.w * f, r.cy(), 6.0, WHITE);
+    }
+}
+
+// ---------- on top of everything ----------
+
+fn menu(app: &mut App, ui: &mut Ui, w: f32, h: f32) {
+    let Some(m) = app.menu.take() else { return };
+    let mw = m.items.iter().map(|i| ui.g.width(&i.0, 14.0, W::Regular)).fold(160.0, f32::max) + 64.0;
+    let mh = m.items.len() as f32 * 40.0 + 8.0;
+    let r = rect(m.x.clamp(8.0, (w - mw - 8.0).max(8.0)), if m.y + mh > h - 8.0 { (m.y - mh).max(8.0) } else { m.y }, mw, mh);
+    ui.cover(r);
+    ui.g.shadow(r, 4.0, 24.0, 16.0, 0.5);
+    ui.g.round(r, 4.0, Color(0x282828, 1.0));
+    let mut done = false;
+    for (i, (label, icon, act)) in m.items.iter().enumerate() {
+        let rr = rect(r.x + 4.0, r.y + 4.0 + i as f32 * 40.0, mw - 8.0, 40.0);
+        let hit = ui.button(id(("menu", i)), rr);
+        if hit.over {
+            ui.g.round(rr, 2.0, Color(0xffffff, 0.10));
+            if let Act::Go(Route::Page(u)) = act {
+                app.fetch(u);
+            }
+        }
+        let c = if hit.over { WHITE } else { Color(0xffffff, 0.9) };
+        ui.g.icon(icon, rect(rr.x + 12.0, rr.cy() - 8.0, 16.0, 16.0), if hit.over { WHITE } else { SUB });
+        ui.g.text(label, 14.0, W::Regular, rr.x + 40.0, rr.cy(), mw, c);
+        if hit.click {
+            app.acts.push(act.clone());
+            done = true;
+        }
+    }
+    ui.top = false;
+    done |= !m.fresh && (ui.i.pressed || ui.i.right) && !r.has(ui.i.x, ui.i.y);
+    done |= ui.i.keys.contains(&Key::Esc);
+    if !done {
+        app.menu = Some(Menu { fresh: false, ..m });
+    }
+}
+
+fn toast(app: &mut App, ui: &mut Ui, w: f32, h: f32) {
+    let Some((s, at)) = app.toast.clone() else { return };
+    let t = at.elapsed().as_secs_f32();
+    if t > 2.6 {
+        app.toast = None;
+        return;
+    }
+    let a = (t / 0.12).min((2.6 - t) / 0.25).clamp(0.0, 1.0);
+    ui.more = true;
+    let tw = ui.g.width(&s, 14.0, W::Regular) + 32.0;
+    let r = rect((w - tw) / 2.0, h - BAR - 64.0, tw, 44.0);
+    ui.g.shadow(r, 8.0, 24.0, 8.0, 0.5 * a);
+    ui.g.round(r, 8.0, WHITE.a(a));
+    ui.g.text(&s, 14.0, W::Regular, r.x + 16.0, r.cy(), tw, BLACK.a(a));
+}
+
+fn login(app: &mut App, ui: &mut Ui, w: f32, h: f32) {
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    ui.g.fill(rect(0.0, 0.0, w, h), BASE);
+    ui.g.text_mid("Rustify", 48.0, W::Black, cx, cy - 92.0, WHITE);
+    ui.g.text_mid("Your Spotify Premium account, in a light player.", 16.0, W::Regular, cx, cy - 44.0, SUB);
+    let r = Rect::centered(cx, cy + 20.0, 280.0, 48.0);
+    let hit = ui.button(id("login"), r);
+    ui.g.round(r, 24.0, if hit.over { Color(0x3be477, 1.0) } else { GREEN });
+    ui.g.text_mid(if app.waiting_login { "Open the login page again" } else { "Log in with Spotify" }, 16.0, W::Bold, cx, r.cy(), BLACK);
+    let note = if app.waiting_login { "Finish logging in in your browser. Rustify continues by itself." } else { "Opens Spotify's own login page in your browser. Rustify never sees your password." };
+    ui.g.text_mid(note, 14.0, W::Regular, cx, cy + 72.0, SUB);
+    if hit.click {
+        app.acts.push(Act::Login);
+    }
+    toast(app, ui, w, h);
+}
