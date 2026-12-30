@@ -2,6 +2,7 @@
 use crate::gfx::{Pixels, decode, tint};
 use crate::model::*;
 use crate::player::{Do, Player, Status};
+use crate::sound::{self, LOCAL, S, is_local};
 use librespot_core::authentication::Credentials;
 use librespot_core::{Session, SessionConfig, SpotifyId};
 use librespot_protocol::autoplay_context_request::AutoplayContextRequest;
@@ -18,11 +19,32 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::{JoinSet, block_in_place};
 
+#[path = "web.rs"]
+mod web;
+
+/// Listening together: the link others join with, and who is there.
+#[derive(Clone, Default, Debug)]
+pub struct Jam {
+    pub id: String,
+    pub link: String,
+    pub people: Vec<String>,
+}
+
+/// What the Spotify app's own settings on this PC say.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Prefs {
+    pub volume: Option<f32>,
+    pub leveled: Option<bool>,
+    pub startup: Option<bool>,
+}
+
 pub enum Cmd {
     Login,
     Logout,
     Open(String),
     Search(String),
+    Home,
+    Browse,
     Pic(String, u32),
     Art(String, String),
     Lyrics(Arc<Track>),
@@ -37,6 +59,25 @@ pub enum Cmd {
     ForgetKey,
     Outside(String),
     Like(String, bool),
+    /// Follow, save or remove a playlist, album or artist.
+    Keep(String, bool),
+    AddTo(String, Vec<String>),
+    TakeFrom(String, String),
+    Create(String, Vec<String>),
+    Describe(String, String, String),
+    Radio(String),
+    Credits(String),
+    /// Look for a Jam, start one, or end the one with this id.
+    Jam(bool),
+    EndJam(String),
+    Eq(bool, [f32; 6]),
+    Leveling(u8),
+    PickFolder,
+    Scan(Vec<String>),
+    Startup(bool),
+    ClearCache,
+    /// Takes over what the Spotify app has on this PC and in the account.
+    Import,
     /// The list is running out: what plays after it (the list, songs just played).
     More(String, Vec<String>),
     Save(Box<Settings>, HashMap<String, u32>),
@@ -45,12 +86,23 @@ pub enum Cmd {
 pub enum Ev {
     NeedLogin,
     Ready(String),
+    Home(Vec<Shelf>),
+    Browse(Vec<Tile>),
+    Credits(String, Vec<(String, String)>),
+    /// Go to this page: it was just made.
+    Open(String),
+    Jam(Option<Jam>),
+    Imported(Prefs),
+    /// A folder chosen for local files.
+    Folder(String),
+    /// Soloist started as this process.
+    Soloist(u32),
     Library(Library),
     Page(Page),
     Found(String, Found),
     Pic(String, u32, Option<(Pixels, Option<u32>)>),
     Art(String, Vec<u8>),
-    Lyrics(String, Vec<(u32, String)>),
+    Lyrics(String, Vec<Line>),
     Playing(String, u32),
     Paused(String, u32),
     Ended(String),
@@ -89,17 +141,31 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("runtime");
     let _in = rt.enter();
     let http = reqwest::Client::builder().user_agent("Rustify").timeout(Duration::from_secs(15)).build().expect("web client");
-    let volume = load::<Settings>("settings.json").unwrap_or_default().volume;
+    let set = load::<Settings>("settings.json").unwrap_or_default();
+    let sound = sound::start({
+        let (tx, wake) = (tx.clone(), wake.clone());
+        move |e| {
+            let _ = tx.send(e);
+            wake();
+        }
+    });
+    let _ = sound.send(S::Volume(set.volume));
+    let _ = sound.send(S::Eq(set.eq_on, set.eq));
     let player = Player::start(
         {
-            let (tx, wake) = (tx.clone(), wake.clone());
+            let (tx, wake, sound) = (tx.clone(), wake.clone(), Mutex::new(sound.clone()));
             move |e| {
+                if let Ev::Soloist(pid) = e {
+                    let _ = sound.lock().unwrap().send(S::Soloist(pid));
+                    return;
+                }
                 let _ = tx.send(e);
                 wake();
             }
         },
         http.clone(),
-        volume,
+        set.volume,
+        set.leveling,
     );
     let b = Arc::new(Back {
         tx,
@@ -115,16 +181,54 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
     });
     rt.spawn(b.clone().stay_connected());
     rt.spawn_blocking(trim_pictures);
+    let mut local = false; // a file from this PC plays, not Soloist
     while let Ok(cmd) = rx.recv() {
         let b = b.clone();
         match cmd {
             // these must keep their order, so they run right here; none of them waits
-            Cmd::Play(uri, ms) => b.player.send(Do::Play(uri, ms)),
+            Cmd::Play(uri, ms) => {
+                if is_local(&uri) {
+                    if !local {
+                        b.player.send(Do::Pause);
+                    }
+                    let _ = sound.send(S::Play(uri.clone(), ms));
+                } else {
+                    let _ = sound.send(S::Stop);
+                    b.player.send(Do::Play(uri.clone(), ms));
+                }
+                local = is_local(&uri);
+            }
+            Cmd::Preload(uri) if is_local(&uri) => {} // starts when this one is over
             Cmd::Preload(uri) => b.player.send(Do::Queue(uri)),
+            Cmd::Pause if local => drop(sound.send(S::Pause)),
+            Cmd::Resume if local => drop(sound.send(S::Resume)),
+            Cmd::Seek(ms) if local => drop(sound.send(S::Seek(ms))),
             Cmd::Pause => b.player.send(Do::Pause),
             Cmd::Resume => b.player.send(Do::Resume),
             Cmd::Seek(ms) => b.player.send(Do::Seek(ms)),
-            Cmd::Volume(v) => b.player.send(Do::Volume(v)),
+            Cmd::Volume(v) => {
+                let _ = sound.send(S::Volume(v));
+                b.player.send(Do::Volume(v));
+            }
+            Cmd::Eq(on, db) => drop(sound.send(S::Eq(on, db))),
+            Cmd::Leveling(n) => b.player.send(Do::Leveling(n)),
+            Cmd::PickFolder => drop(std::thread::spawn(move || {
+                if let Some(f) = pick_folder() {
+                    b.say(Ev::Folder(f));
+                }
+            })),
+            Cmd::Scan(folders) => drop(rt.spawn_blocking(move || {
+                let tracks: Vec<Arc<Track>> = sound::scan(&folders).into_iter().map(Arc::new).collect();
+                b.say(Ev::Page(Page::List(List { uri: LOCAL.into(), label: "On this PC".into(), title: "Local files".into(), total: tracks.len(), tracks, ..Default::default() })));
+            })),
+            Cmd::Startup(on) => start_with_windows(on),
+            Cmd::Import => drop(rt.spawn(async move {
+                match b.library().await {
+                    Ok(()) => b.say(Ev::Imported(block_in_place(spotify_prefs))),
+                    Err(e) => b.trouble("Importing", e),
+                }
+            })),
+            Cmd::ClearCache => drop(rt.spawn_blocking(|| std::fs::remove_dir_all(dir().join("img")).and_then(|_| std::fs::create_dir_all(dir().join("img"))))),
             Cmd::SetUp(key) => drop(rt.spawn(async move {
                 b.say(Ev::Player(Status::Working("Getting Soloist from Spotify")));
                 if let Err(e) = b.player.set_up(&key, &b.http).await {
@@ -146,9 +250,71 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
             Cmd::Logout => b.logout(),
             Cmd::Open(uri) => drop(rt.spawn(async move { b.open(uri).await })),
             Cmd::Search(q) => drop(rt.spawn(async move {
-                match b.search(&q).await {
+                match b.find(&q).await {
                     Ok(f) => b.say(Ev::Found(q, f)),
                     Err(e) => b.trouble("Search", e),
+                }
+            })),
+            Cmd::Home => drop(rt.spawn(async move {
+                if let Some(h) = block_in_place(|| load("home.json")) {
+                    b.say(Ev::Home(h));
+                }
+                match b.home().await {
+                    Ok(h) => b.say(Ev::Home(h)),
+                    Err(e) => note(&format!("home: {e}")),
+                }
+            })),
+            Cmd::Browse => drop(rt.spawn(async move {
+                if let Some(t) = block_in_place(|| load("browse.json")) {
+                    b.say(Ev::Browse(t));
+                }
+                match b.browse().await {
+                    Ok(t) => b.say(Ev::Browse(t)),
+                    Err(e) => note(&format!("browse: {e}")),
+                }
+            })),
+            Cmd::Keep(uri, on) => drop(rt.spawn(async move { b.edit("Changing your library", &uri, b.keep(&uri, on)).await })),
+            Cmd::AddTo(uri, songs) => drop(rt.spawn(async move { b.edit("Adding to the playlist", &uri, b.add_to(&uri, &songs)).await })),
+            Cmd::TakeFrom(uri, song) => drop(rt.spawn(async move { b.edit("Removing the song", &uri, b.take_from(&uri, &song)).await })),
+            Cmd::Describe(uri, name, desc) => drop(rt.spawn(async move { b.edit("Renaming the playlist", &uri, b.describe(&uri, &name, &desc)).await })),
+            Cmd::Create(name, songs) => drop(rt.spawn(async move {
+                match b.create(&name, &songs).await {
+                    Ok(uri) => {
+                        let _ = b.library().await;
+                        b.open(uri.clone()).await;
+                        b.say(Ev::Open(uri));
+                    }
+                    Err(e) => b.trouble("Creating the playlist", e),
+                }
+            })),
+            Cmd::Radio(uri) => drop(rt.spawn(async move {
+                match b.radio(&uri).await {
+                    Ok(u) => b.say(Ev::Open(u)),
+                    Err(e) => b.trouble("Finding similar music", e),
+                }
+            })),
+            Cmd::Credits(uri) => drop(rt.spawn(async move {
+                match b.credits(&uri).await {
+                    Ok(c) => b.say(Ev::Credits(uri, c)),
+                    Err(e) => b.trouble("Loading the credits", e),
+                }
+            })),
+            Cmd::Jam(start) => drop(rt.spawn(async move {
+                match b.jam(start).await {
+                    Ok(j) => b.say(Ev::Jam(Some(j))),
+                    Err(e) => {
+                        note(&format!("jam: {e}"));
+                        b.say(Ev::Jam(None));
+                        if start {
+                            b.say(Ev::Say("Spotify didn't start a Jam for this account".into()));
+                        }
+                    }
+                }
+            })),
+            Cmd::EndJam(id) => drop(rt.spawn(async move {
+                match b.end_jam(&id).await {
+                    Ok(()) => b.say(Ev::Jam(None)),
+                    Err(e) => b.trouble("Ending the Jam", e),
                 }
             })),
             Cmd::Pic(pic, px) => drop(rt.spawn(async move {
@@ -165,7 +331,7 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
                 b.say(Ev::Lyrics(t.uri.clone(), l));
             })),
             Cmd::Like(uri, on) => drop(rt.spawn(async move {
-                if let Err(e) = b.like(&uri, on).await {
+                if let Err(e) = b.mark("collection", &uri, on).await {
                     b.trouble("Saving that song", e);
                 }
             })),
@@ -368,6 +534,7 @@ impl Back {
         let page = match uri.split(':').nth(1) {
             Some("album") => self.album(&uri).await,
             Some("artist") => self.artist(&uri).await,
+            Some("user") => self.profile(&uri).await,
             Some("collection") => self.liked().await.map(|(l, _)| l),
             _ => self.playlist(&uri).await,
         };
@@ -397,6 +564,7 @@ impl Back {
         let added: HashMap<&str, i64> = items.iter().map(|i| (i.uri(), i.attributes.timestamp() / 1000)).collect();
         let tracks: Vec<Arc<Track>> = self.tracks(&uris).await?.into_iter().map(|t| dated(t, &added)).collect();
         let owner = list.owner_username().to_owned();
+        let mine = owner == s.username() || list.attributes.collaborative();
         let name = self.names([owner.clone()].into()).await.remove(&owner).unwrap_or(owner.clone());
         let a = &list.attributes;
         let mut cover = attr_cover(a);
@@ -414,6 +582,7 @@ impl Back {
             cover,
             total: tracks.len(),
             tracks,
+            mine,
         }))
     }
 
@@ -433,6 +602,7 @@ impl Back {
             cover: c.cover,
             total: tracks.len(),
             tracks,
+            mine: false,
         }))
     }
 
@@ -456,10 +626,10 @@ impl Back {
                 Shelf { title: title.to_string(), cards }
             })
             .collect();
-        shelves.push(Shelf { title: "Fans also like".into(), cards: related.iter().filter_map(|u| others.get(u).map(|x| artist_card(u.clone(), x))).collect() });
+        shelves.push(Shelf { title: "Similar artists".into(), cards: related.iter().filter_map(|u| others.get(u).map(|x| artist_card(u.clone(), x))).collect() });
         shelves.retain(|s| !s.cards.is_empty());
         let c = artist_card(uri.into(), &a);
-        Ok(Page::Artist(Artist { uri: uri.into(), name: c.title, cover: c.cover, bio: a.biography.first().map(|b| plain(b.text())).unwrap_or_default(), top: top.unwrap_or_default(), shelves }))
+        Ok(Page::Artist(Artist { uri: uri.into(), name: c.title, cover: c.cover, bio: a.biography.first().map(|b| plain(b.text())).unwrap_or_default(), top: top.unwrap_or_default(), shelves, label: "Artist".into(), ..Default::default() }))
     }
 
     // ---------- the library ----------
@@ -505,7 +675,7 @@ impl Back {
     }
 
     /// The Liked Songs page, plus the albums saved in the same place.
-    async fn liked(&self) -> Res<(Page, Vec<String>)> {
+    async fn liked(&self) -> Res<(Page, Vec<(String, i64)>)> {
         let saved = self.saved("collection").await?;
         let (songs, rest): (Vec<_>, Vec<_>) = saved.into_iter().partition(|x| x.0.starts_with("spotify:track:"));
         let uris: Vec<String> = songs.iter().map(|x| x.0.clone()).collect();
@@ -514,15 +684,20 @@ impl Back {
         let me = self.session()?.username();
         let name = self.names([me.clone()].into()).await.remove(&me).unwrap_or_default();
         let page = Page::List(List { uri: crate::app::LIKED.into(), kind: Kind::Liked, label: "Playlist".into(), title: "Liked Songs".into(), owner: Named { name, uri: String::new() }, total: tracks.len(), tracks, ..Default::default() });
-        Ok((page, rest.into_iter().map(|x| x.0).filter(|u| u.starts_with("spotify:album:")).collect()))
+        Ok((page, rest.into_iter().filter(|x| x.0.starts_with("spotify:album:")).collect()))
     }
 
     async fn library(&self) -> Res<()> {
         let s = self.session()?;
-        let (root, liked, artists) = tokio::join!(s.spclient().get_rootlist(0, Some(1000)), self.liked(), self.saved("artist"));
+        let me = s.username();
+        let (root, liked, artists, pins, face) = tokio::join!(s.spclient().get_rootlist(0, Some(1000)), self.liked(), self.saved("artist"), self.saved("ylpin"), async { s.spclient().get_user_profile(&me, Some(0), Some(0)).await });
+        let face: Value = face.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let pins: Vec<String> = pins.unwrap_or_default().into_iter().map(|p| p.0).collect();
         let root = SelectedListContent::parse_from_bytes(&root?)?;
         let (page, albums) = liked?;
-        let artists: Vec<String> = artists.unwrap_or_default().into_iter().map(|x| x.0).filter(|u| u.starts_with("spotify:artist:")).collect();
+        let artists: Vec<(String, i64)> = artists.unwrap_or_default().into_iter().filter(|x| x.0.starts_with("spotify:artist:")).collect();
+        let added: HashMap<String, i64> = albums.iter().chain(&artists).cloned().chain(root.contents.items.iter().map(|i| (i.uri().to_owned(), i.attributes.timestamp() / 1000))).collect();
+        let (albums, artists): (Vec<String>, Vec<String>) = (albums.into_iter().map(|x| x.0).collect(), artists.into_iter().map(|x| x.0).collect());
         let lists: Vec<_> = root.contents.items.iter().zip(&root.contents.meta_items).filter(|(i, m)| i.uri().contains(":playlist:") && !m.attributes.name().is_empty()).collect();
         let owners = lists.iter().map(|(_, m)| m.owner_username().to_owned()).collect();
         let (names, albums_m, artists_m) = tokio::join!(self.names(owners), self.batch::<meta::Album>(ExtensionKind::ALBUM_V4, &albums), self.batch::<meta::Artist>(ExtensionKind::ARTIST_V4, &artists));
@@ -536,14 +711,17 @@ impl Back {
                 {
                     cover = l.cover;
                 }
-                LibItem { uri: i.uri().into(), title: m.attributes.name().into(), kind: Kind::Playlist, owner: names.get(m.owner_username()).cloned().unwrap_or_default(), cover }
+                LibItem { uri: i.uri().into(), title: m.attributes.name().into(), kind: Kind::Playlist, owner: names.get(m.owner_username()).cloned().unwrap_or_default(), cover, mine: m.owner_username() == me || m.attributes.collaborative(), ..Default::default() }
             })
             .collect();
-        items.extend(artists.iter().filter_map(|u| artists_m.get(u).map(|a| artist_card(u.clone(), a))).map(|c| LibItem { uri: c.uri, title: c.title, kind: Kind::Artist, owner: String::new(), cover: c.cover }));
-        items.extend(albums.iter().filter_map(|u| albums_m.get(u).map(|a| album_card(u.clone(), a))).map(|c| LibItem { uri: c.uri, title: c.title, kind: Kind::Album, owner: c.sub, cover: c.cover }));
+        items.extend(artists.iter().filter_map(|u| artists_m.get(u).map(|a| artist_card(u.clone(), a))).map(|c| LibItem { uri: c.uri, title: c.title, kind: Kind::Artist, cover: c.cover, ..Default::default() }));
+        items.extend(albums.iter().filter_map(|u| albums_m.get(u).map(|a| album_card(u.clone(), a))).map(|c| LibItem { uri: c.uri, title: c.title, kind: Kind::Album, owner: c.sub, cover: c.cover, ..Default::default() }));
+        for i in &mut items {
+            i.pinned = pins.contains(&i.uri);
+            i.added = added.get(&i.uri).copied().unwrap_or(0);
+        }
         let Page::List(l) = &page else { return Ok(()) };
-        let me = s.username();
-        let lib = Library { user: names.get(&me).cloned().unwrap_or(l.owner.name.clone()), items, liked: l.tracks.iter().map(|t| t.uri.clone()).collect() };
+        let lib = Library { me: format!("spotify:user:{me}"), face: face["image_url"].as_str().map(short).unwrap_or_default(), liked_pinned: pins.iter().any(|p| p.contains(":collection")), user: names.get(&me).cloned().unwrap_or(l.owner.name.clone()), items, liked: l.tracks.iter().map(|t| t.uri.clone()).collect() };
         block_in_place(|| {
             save("library.json", &lib);
             save(&page_file(crate::app::LIKED), &page);
@@ -553,18 +731,15 @@ impl Back {
         Ok(())
     }
 
-    async fn like(&self, uri: &str, on: bool) -> Res<()> {
-        let s = self.session()?;
-        let mut item = vec![];
-        wire::text(&mut item, 1, uri);
-        wire::int(&mut item, 2, crate::app::unix_now() as u64);
-        wire::int(&mut item, 3, !on as u64);
-        let mut body = vec![];
-        wire::text(&mut body, 1, &s.username());
-        wire::text(&mut body, 2, "collection");
-        wire::bytes(&mut body, 3, &item);
-        s.spclient().request(&http::Method::POST, "/collection/v2/write", Some(collection_type()), Some(&body)).await?;
-        Ok(())
+    /// Runs a change, then loads what it touched again.
+    async fn edit(&self, what: &str, uri: &str, job: impl Future<Output = Res<()>>) {
+        if let Err(e) = job.await {
+            self.trouble(what, e);
+        }
+        if uri.contains(":playlist:") {
+            self.open(uri.to_owned()).await;
+        }
+        let _ = self.library().await;
     }
 
     /// Account ids to the names people chose. Remembered, since they hardly ever change.
@@ -590,41 +765,6 @@ impl Back {
             block_in_place(|| save("names.json", &known));
         }
         known
-    }
-
-    // ---------- search ----------
-
-    /// Asks for songs; the artists and albums are the ones those songs belong to, playlists come from the library.
-    async fn search(&self, q: &str) -> Res<Found> {
-        let s = self.session()?;
-        let enc: String = q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else if b == b' ' { "+".into() } else { format!("%{b:02X}") }).collect();
-        let c = s.spclient().get_context(&format!("spotify:search:{enc}")).await?;
-        let uris: Vec<String> = c.pages.iter().flat_map(|p| &p.tracks).map(|t| t.uri().to_owned()).collect();
-        let tracks = self.tracks(&uris).await?;
-        let mut artists: Vec<(Named, usize)> = vec![];
-        let mut albums: Vec<Card> = vec![];
-        for t in &tracks {
-            for a in &t.artists {
-                match artists.iter_mut().find(|x| x.0.uri == a.uri) {
-                    Some(x) => x.1 += 1,
-                    None => artists.push((a.clone(), 1)),
-                }
-            }
-            if !albums.iter().any(|c| c.uri == t.album.uri) {
-                albums.push(Card { uri: t.album.uri.clone(), title: t.album.name.clone(), sub: t.artists.first().map(|a| a.name.clone()).unwrap_or_default(), cover: t.cover.clone(), round: false });
-            }
-        }
-        artists.sort_by_key(|(a, n)| std::cmp::Reverse((a.name.to_lowercase() == q, a.name.to_lowercase().starts_with(q), *n)));
-        artists.truncate(12);
-        let ids: Vec<String> = artists.into_iter().map(|a| a.0.uri).collect();
-        let faces = self.batch::<meta::Artist>(ExtensionKind::ARTIST_V4, &ids).await.unwrap_or_default();
-        let lib: Library = block_in_place(|| load("library.json")).unwrap_or_default();
-        Ok(Found {
-            tracks,
-            artists: ids.iter().filter_map(|u| faces.get(u).map(|a| artist_card(u.clone(), a))).collect(),
-            albums,
-            playlists: lib.items.into_iter().filter(|i| i.kind == Kind::Playlist && i.title.to_lowercase().contains(q)).map(|i| Card { uri: i.uri, title: i.title, sub: i.owner, cover: i.cover, round: false }).collect(),
-        })
     }
 
     /// Songs like the ones just played, for when a list ends.
@@ -662,6 +802,11 @@ impl Back {
     }
 
     async fn picture(&self, pic: &str, px: u32) -> Res<(Pixels, Option<u32>)> {
+        if let Some(path) = pic.strip_prefix("file:").map(str::to_owned) {
+            let p = tokio::task::spawn_blocking(move || sound::cover(&path, px)).await?.ok_or("the file has no cover")?;
+            let t = tint(&p);
+            return Ok((p, Some(t)));
+        }
         let b = self.picture_file(pic, px).await?;
         tokio::task::spawn_blocking(move || {
             unsafe {
@@ -676,32 +821,19 @@ impl Back {
 
     // ---------- lyrics ----------
 
-    async fn lyrics(&self, t: &Track) -> Vec<(u32, String)> {
-        if let Ok(l) = self.lyrics_spotify(t).await
-            && !l.is_empty()
-        {
-            return l;
-        }
-        self.lyrics_lrclib(t).await.unwrap_or_default()
+    async fn lyrics(&self, t: &Track) -> Vec<Line> {
+        let own = if is_local(&t.uri) { vec![] } else { self.lyrics_spotify(t).await.unwrap_or_default() };
+        crate::words::find(&self.http, t, own).await
     }
 
-    async fn lyrics_spotify(&self, t: &Track) -> Res<Vec<(u32, String)>> {
+    async fn lyrics_spotify(&self, t: &Track) -> Res<Vec<Line>> {
         let id = SpotifyId::from_base62(t.uri.rsplit(':').next().unwrap_or_default())?;
         let v: Value = serde_json::from_slice(&self.session()?.spclient().get_lyrics(&id).await?)?;
         if v["lyrics"]["syncType"] == "UNSYNCED" {
             return Ok(vec![]);
         }
         let lines = v["lyrics"]["lines"].as_array().ok_or("no lines")?;
-        Ok(lines.iter().filter_map(|l| Some((l["startTimeMs"].as_str()?.parse().ok()?, sung(l["words"].as_str()?)))).collect())
-    }
-
-    async fn lyrics_lrclib(&self, t: &Track) -> Res<Vec<(u32, String)>> {
-        let secs = (t.ms / 1000).to_string();
-        let artist = t.artists.first().map_or("", |a| a.name.as_str());
-        let q = [("track_name", t.title.as_str()), ("artist_name", artist), ("album_name", &t.album.name), ("duration", &secs)];
-        let r = self.http.get("https://lrclib.net/api/get").query(&q).send().await?.error_for_status()?;
-        let v: Value = serde_json::from_slice(&r.bytes().await?)?;
-        Ok(lrc(v["syncedLyrics"].as_str().unwrap_or_default()))
+        Ok(lines.iter().filter_map(|l| Some(crate::words::line(l["startTimeMs"].as_str()?.parse().ok()?, l["words"].as_str()?))).collect())
     }
 }
 
@@ -796,24 +928,6 @@ fn plain(s: &str) -> String {
     for (a, b) in [("&quot;", "\""), ("&#x27;", "'"), ("&#39;", "'"), ("&#x2F;", "/"), ("&#x2f;", "/"), ("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " "), ("&amp;", "&")] {
         out = out.replace(a, b);
     }
-    out
-}
-
-fn sung(s: &str) -> String {
-    if s.trim().is_empty() { "♪".into() } else { s.trim().into() }
-}
-
-/// `[01:02.34] words` lines to (milliseconds, words).
-fn lrc(s: &str) -> Vec<(u32, String)> {
-    let mut out: Vec<(u32, String)> = s
-        .lines()
-        .filter_map(|l| {
-            let (t, words) = l.strip_prefix('[')?.split_once(']')?;
-            let (m, s) = t.split_once(':')?;
-            Some((m.parse::<u32>().ok()? * 60_000 + (s.parse::<f32>().ok()? * 1000.0) as u32, sung(words)))
-        })
-        .collect();
-    out.sort_by_key(|x| x.0);
     out
 }
 
@@ -926,14 +1040,63 @@ fn seal(b: &[u8], lock: bool) -> Option<Vec<u8>> {
 
 // ---------- housekeeping ----------
 
-/// Keeps the picture folder under 400 MB by dropping the oldest.
+/// Reads the newest settings file of the Spotify app. Its login data in there is never looked at.
+fn spotify_prefs() -> Prefs {
+    let Some(home) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("Spotify")) else { return Prefs::default() };
+    let users = std::fs::read_dir(home.join("Users")).into_iter().flatten().flatten().map(|d| d.path().join("prefs"));
+    let user = users.filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p))).max().and_then(|p| std::fs::read_to_string(p.1).ok());
+    read_prefs(&(user.unwrap_or_default() + "\n" + &std::fs::read_to_string(home.join("prefs")).unwrap_or_default()))
+}
+
+fn read_prefs(s: &str) -> Prefs {
+    let get = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(|v| v.trim().trim_matches('"'));
+    Prefs {
+        volume: get("app.player.volume").and_then(|v| v.parse::<f32>().ok()).map(|v| (v / 65_535.0).clamp(0.0, 1.0)),
+        leveled: get("audio.normalize_v2").and_then(|v| v.parse().ok()),
+        startup: get("app.autostart-mode").map(|v| v != "off"),
+    }
+}
+
+/// Windows' own window for choosing a folder.
+fn pick_folder() -> Option<String> {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        d.Show(Some(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow())).ok()?;
+        let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s
+    }
+}
+
+/// Opens Rustify when Windows starts, or not any more.
+fn start_with_windows(on: bool) {
+    use windows::Win32::System::Registry::*;
+    use windows::core::{HSTRING, w};
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let Ok(exe) = std::env::current_exe() else { return };
+    let v = HSTRING::from(format!("\"{}\"", exe.display()));
+    let r = unsafe {
+        if on { RegSetKeyValueW(HKEY_CURRENT_USER, key, w!("Rustify"), REG_SZ.0, Some(v.as_ptr() as _), (v.len() as u32 + 1) * 2) } else { RegDeleteKeyValueW(HKEY_CURRENT_USER, key, w!("Rustify")) }
+    };
+    if on && r.is_err() {
+        note(&format!("start with Windows: {r:?}"));
+    }
+}
+
+/// Keeps the picture folder under the size from the settings by dropping the oldest.
 fn trim_pictures() {
+    let most = (load::<Settings>("settings.json").unwrap_or_default().cache_mb as u64) << 20;
     let Ok(d) = std::fs::read_dir(dir().join("img")) else { return };
     let mut all: Vec<_> = d.flatten().filter_map(|e| e.metadata().ok().and_then(|m| Some((m.modified().ok()?, m.len(), e.path())))).collect();
     let mut total: u64 = all.iter().map(|x| x.1).sum();
     all.sort();
     for (_, len, path) in all {
-        if total < 400 << 20 {
+        if total < most {
             return;
         }
         if std::fs::remove_file(path).is_ok() {
@@ -993,8 +1156,14 @@ mod tests {
     }
 
     #[test]
-    fn words() {
-        assert_eq!(lrc("[ar:x]\n[00:01.50] one\n[01:00.00]\nnoise"), [(1500, "one".into()), (60_000, "♪".into())]);
+    fn spotifys_settings_are_read() {
+        let p = read_prefs("audio.normalize_v2=false\r\napp.player.volume=32767\nautologin.username=\"x\"\napp.autostart-mode=\"off\"\n");
+        assert_eq!((p.volume.map(|v| (v * 100.0).round()), p.leveled, p.startup), (Some(50.0), Some(false), Some(false)));
+        assert_eq!(read_prefs("app.player.volume=loud"), Prefs::default());
+    }
+
+    #[test]
+    fn descriptions_lose_their_markup() {
         assert_eq!(plain("a <a href=\"x\">b</a> &amp; c"), "a b & c");
     }
 
@@ -1022,8 +1191,12 @@ mod tests {
         };
         assert!(wait("login", 20, &mut |e| matches!(e, Ev::Ready(_)).then(String::new)));
         let mut lib = Library::default();
-        wait("library", 20, &mut |e| if let Ev::Library(l) = e { lib = l; Some(format!("{} items", lib.items.len())) } else { None });
+        wait("library", 20, &mut |e| if let Ev::Library(l) = e { lib = l; Some(format!("{} items, {} pinned, {} mine, face {}", lib.items.len(), lib.items.iter().filter(|i| i.pinned).count(), lib.items.iter().filter(|i| i.mine).count(), !lib.face.is_empty())) } else { None });
         println!("ready after {:.1} s", start.elapsed().as_secs_f32());
+        send(Cmd::Home);
+        wait("home", 12, &mut |e| if let Ev::Home(h) = e { Some(format!("{:?}", h.iter().map(|s| s.cards.len()).collect::<Vec<_>>())) } else { None });
+        send(Cmd::Browse);
+        wait("browse", 25, &mut |e| if let Ev::Browse(t) = e { Some(format!("{} tiles, {} with pictures", t.len(), t.iter().filter(|t| !t.cover.is_empty()).count())) } else { None });
         let mut album = String::new();
         for q in ["hello", "daft punk", "zzqqxxyy"] {
             send(Cmd::Search(q.into()));
@@ -1037,7 +1210,7 @@ mod tests {
                 _ => None,
             });
         }
-        for uri in [album, "spotify:artist:4tZwfgrHOc3mvqYlEYSvVi".into()] {
+        for uri in [album, "spotify:artist:4tZwfgrHOc3mvqYlEYSvVi".into(), lib.me.clone()] {
             for _ in 0..2 {
                 send(Cmd::Open(uri.clone()));
                 wait("page", 12, &mut |e| match e {
@@ -1052,9 +1225,78 @@ mod tests {
         wait("liked", 12, &mut |e| if let Ev::Page(Page::List(l)) = e { songs = l.tracks; Some(songs.len().to_string()) } else { None });
         for t in songs.iter().take(6) {
             send(Cmd::Lyrics(t.clone()));
-            wait("lyrics", 12, &mut |e| if let Ev::Lyrics(_, l) = e { Some(format!("{} lines", l.len())) } else { None });
+            wait("lyrics", 12, &mut |e| if let Ev::Lyrics(_, l) = e { Some(format!("{} lines, {} timed word by word", l.len(), l.iter().filter(|x| !x.words.is_empty()).count())) } else { None });
         }
         send(Cmd::More(songs[0].uri.clone(), songs.iter().take(5).map(|t| t.uri.clone()).collect()));
         wait("similar songs", 12, &mut |e| if let Ev::More(_, t) = e { Some(t.len().to_string()) } else { None });
+    }
+
+    /// Makes a playlist called "Rustify test" in the real account, changes it, and takes it away again. Saves and forgets one album. Touches nothing else.
+    #[test]
+    #[ignore]
+    fn editing() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (etx, erx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || run(rx, etx, || {}));
+        let send = |c: Cmd| tx.send(c).unwrap();
+        let wait = |what: &str, f: &mut dyn FnMut(Ev) -> bool| {
+            let t = std::time::Instant::now();
+            while let Ok(e) = erx.recv_timeout(Duration::from_secs(12).saturating_sub(t.elapsed())) {
+                if let Ev::Say(s) = &e {
+                    println!("  says: {s}");
+                }
+                if f(e) {
+                    println!("{what}: ok after {:.1} s", t.elapsed().as_secs_f32());
+                    return true;
+                }
+            }
+            println!("{what}: FAILED");
+            false
+        };
+        let song = |n: usize| ["spotify:track:4uLU6hMCjMI75M1A2tKUQC", "spotify:track:11dFghVXANMlKmJXsNCbNl"][n].to_owned();
+        assert!(wait("library", &mut |e| matches!(e, Ev::Library(_))));
+        let clean = |erx: &std::sync::mpsc::Receiver<Ev>| {
+            send(Cmd::Import);
+            let mut left = vec![];
+            for _ in 0..8 {
+                let Some(l) = erx.iter().find_map(|e| if let Ev::Library(l) = e { Some(l) } else { None }) else { return };
+                left = l.items.into_iter().filter(|i| i.mine && ["Rustify test", "Rustify test 2"].contains(&i.title.as_str())).map(|i| i.uri).collect::<Vec<_>>();
+                match left.first() {
+                    Some(u) => send(Cmd::Keep(u.clone(), false)), // answers with a new library
+                    None => break,
+                }
+            }
+            println!("test playlists left in the account: {}", left.len());
+        };
+        clean(&erx);
+        let mut uri = String::new();
+        send(Cmd::Create("Rustify test".into(), vec![song(0)]));
+        if !wait("create", &mut |e| if let Ev::Open(u) = e { uri = u; true } else { false }) {
+            return;
+        }
+        let mine = |e: &Ev, f: &dyn Fn(&List) -> bool| matches!(e, Ev::Page(Page::List(l)) if l.uri == uri && f(l));
+        send(Cmd::AddTo(uri.clone(), vec![song(1)]));
+        wait("add", &mut |e| mine(&e, &|l| l.tracks.len() == 2 && l.mine));
+        send(Cmd::TakeFrom(uri.clone(), song(0)));
+        wait("take out", &mut |e| mine(&e, &|l| l.tracks.len() == 1 && l.tracks[0].uri == song(1)));
+        send(Cmd::Describe(uri.clone(), "Rustify test 2".into(), "x & y".into()));
+        wait("rename", &mut |e| mine(&e, &|l| l.title == "Rustify test 2" && l.desc.starts_with('x')));
+        // an album nobody has saved here, in and out again
+        let album = "spotify:album:4LH4d3cOWNNsVw41Gqt2kv";
+        for on in [true, false] {
+            send(Cmd::Keep(album.into(), on));
+            let mut tries = 0;
+            wait(if on { "save album" } else { "forget album" }, &mut |e| {
+                let Ev::Library(l) = e else { return false };
+                tries += 1;
+                let ok = l.items.iter().any(|i| i.uri == album) == on;
+                if !ok && tries < 5 {
+                    std::thread::sleep(Duration::from_secs(1));
+                    send(Cmd::Import);
+                }
+                ok
+            });
+        }
+        clean(&erx);
     }
 }

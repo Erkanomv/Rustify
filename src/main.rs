@@ -7,8 +7,10 @@ mod icons;
 mod model;
 mod player;
 mod smtc;
+mod sound;
 mod ui;
 mod views;
+mod words;
 mod window;
 
 fn main() {

@@ -44,11 +44,13 @@ fn list(uri: &str) -> Page {
         let others = (1..8).map(|i| { let a = (n + i) % 8; Card { uri: format!("spotify:artist:demo{a}"), title: ARTISTS[a].into(), sub: "Artist".into(), cover: format!("demo:{}", a + 20), round: true } }).collect();
         return Page::Artist(Artist {
             uri: uri.into(),
-            name: ARTISTS[n].into(),
+            name: ARTISTS[n % 8].into(),
             cover: format!("demo:{}", n + 20),
             bio: "A made-up band for trying Rustify out. They formed in a harbor town, wrote three albums about the weather and still rehearse above a bakery.".into(),
             top: (0..24).filter(|i| i * 7 % 8 == n).chain(0..8).take(10).map(|i| Arc::new(track(i))).collect(),
-            shelves: vec![Shelf { title: "Albums".into(), cards: cards(1) }, Shelf { title: "Singles and EPs".into(), cards: cards(3) }, Shelf { title: "Fans also like".into(), cards: others }],
+            shelves: vec![Shelf { title: "Albums".into(), cards: cards(1) }, Shelf { title: "Singles and EPs".into(), cards: cards(3) }, Shelf { title: "Similar artists".into(), cards: others }],
+            followers: 0,
+            label: "Artist".into(),
         });
     }
     let album = uri.contains(":album:");
@@ -64,15 +66,22 @@ fn list(uri: &str) -> Page {
         cover: if album { format!("demo:{n}") } else { format!("demo:{}", n + 40) },
         total: tracks.len(),
         tracks,
+        mine: !album && uri != LIKED && n % 3 != 1,
     })
 }
 
+fn home() -> Vec<Shelf> {
+    let lists = |k: usize| (0..9).map(|i| (i * k + 1) % 9).map(|i| Card { uri: format!("spotify:playlist:demo{i}"), title: LISTS[i].into(), sub: "Songs picked for this mood".into(), cover: format!("demo:{}", i + 40), round: false }).collect();
+    let albums = (0..8).map(|i| Card { uri: format!("spotify:album:demo{i}"), title: ALBUMS[i].into(), sub: ARTISTS[i].into(), cover: format!("demo:{i}"), round: false }).collect();
+    vec![Shelf { title: "Mixes for you".into(), cards: lists(2) }, Shelf { title: "New this week".into(), cards: albums }, Shelf { title: "Because you like Kite Season".into(), cards: lists(4) }]
+}
+
 fn library() -> Library {
-    let item = |uri: String, title: &str, kind, owner: &str, cover: usize| LibItem { uri, title: title.into(), kind, owner: owner.into(), cover: format!("demo:{cover}") };
+    let item = |uri: String, title: &str, kind, owner: &str, cover: usize| LibItem { uri, title: title.into(), kind, owner: owner.into(), cover: format!("demo:{cover}"), added: 1_790_000_000 - cover as i64 * 1000, pinned: cover == 42 || cover == 21, mine: owner == "Robin" };
     let mut items: Vec<_> = (0..9).map(|i| item(format!("spotify:playlist:demo{i}"), LISTS[i], Kind::Playlist, if i % 3 == 1 { "Spotify" } else { "Robin" }, i + 40)).collect();
     items.extend((0..5).map(|i| item(format!("spotify:artist:demo{i}"), ARTISTS[i], Kind::Artist, "", i + 20)));
     items.extend((0..6).map(|i| item(format!("spotify:album:demo{i}"), ALBUMS[i], Kind::Album, ARTISTS[i], i)));
-    Library { user: "Robin".into(), items, liked: (0..60).step_by(3).map(|i| format!("spotify:track:demo{i}")).collect() }
+    Library { user: "Robin".into(), me: "spotify:user:robin".into(), face: "demo:27".into(), liked_pinned: false, items, liked: (0..60).step_by(3).map(|i| format!("spotify:track:demo{i}")).collect() }
 }
 
 fn search(q: &str) -> Found {
@@ -130,6 +139,7 @@ fn bmp(p: &Pixels) -> Vec<u8> {
 pub fn run(rx: std::sync::mpsc::Receiver<Cmd>, ev: Sender<Ev>, wake: impl Fn()) {
     let _ = ev.send(Ev::Ready("Robin".into()));
     let _ = ev.send(Ev::Library(library()));
+    let _ = ev.send(Ev::Home(home()));
     wake();
     let mut now: Option<(String, Instant, u32, bool)> = None; // song, since when, from where, playing
     let len = |u: &str| track(u.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(0)).ms;
@@ -154,8 +164,23 @@ pub fn run(rx: std::sync::mpsc::Receiver<Cmd>, ev: Sender<Ev>, wake: impl Fn()) 
             Ok(Cmd::Seek(ms)) => { let Some(n) = &mut now else { continue }; (n.1, n.2) = (Instant::now(), ms); if n.3 { Ev::Playing(n.0.clone(), ms) } else { Ev::Paused(n.0.clone(), ms) } }
             Ok(Cmd::Lyrics(t)) => {
                 let words = ["Lights come up across the city", "Every word lands right on time", "Hold the note and let it ring", "One more round, we are not done yet", "Turn it up and sing along", "Last line fading into the night"];
-                Ev::Lyrics(t.uri.clone(), (0..t.ms / 4000).map(|i| (i * 4000 + 1000, words[i as usize % 6].to_string())).collect())
+                let lines = (0..t.ms / 4000).map(|i| {
+                    let (text, start) = (words[i as usize % 6], i * 4000 + 1000);
+                    let step = 3200 / text.split(' ').count() as u32;
+                    let mut at = 0;
+                    let timed = text.split(' ').enumerate().map(|(k, w)| { let from = at; at += w.len() as u32 + 1; (start + k as u32 * step, start + (k as u32 + 1) * step, from, (at).min(text.len() as u32)) }).collect();
+                    Line { ms: start, end: start + 3600, text: text.into(), words: timed }
+                });
+                Ev::Lyrics(t.uri.clone(), lines.collect())
             }
+            Ok(Cmd::Home) => Ev::Home(home()),
+            Ok(Cmd::Browse) => {
+                let tiles = [("Late night", 0x503750), ("Loud guitars", 0x8c1932), ("Morning coffee", 0xa56752), ("Road songs", 0x0d73ec), ("Rainy days", 0x477d95), ("New faces", 0xe8115b), ("Study room", 0x608108), ("Dance floor", 0x7358ff), ("Quiet piano", 0x1e3264), ("Gym", 0x777777), ("Old gold", 0xbc5900), ("Festival", 0xdc148c)];
+                Ev::Browse(tiles.iter().enumerate().map(|(i, (t, c))| Tile { title: t.to_string(), color: *c, cover: format!("demo:{}", i + 70) }).collect())
+            }
+            Ok(Cmd::Credits(u)) => Ev::Credits(u, [("Nova Lane", "Main artist"), ("Paper Harbor", "Featured artist"), ("R. Made-Up", "Composer"), ("Nowhere Records", "Label")].map(|(a, b)| (a.into(), b.into())).to_vec()),
+            Ok(Cmd::Jam(true)) => Ev::Jam(Some(crate::backend::Jam { id: "1".into(), link: "https://example.com/jam/demo".into(), people: vec!["Robin".into(), "Sam".into()] })),
+            Ok(Cmd::Scan(_)) => Ev::Page(Page::List(List { uri: crate::sound::LOCAL.into(), label: "On this PC".into(), title: "Local files".into(), total: 9, tracks: (0..9).map(|i| Arc::new(track(i))).collect(), ..Default::default() })),
             Ok(_) => continue,
         };
         let _ = ev.send(out);

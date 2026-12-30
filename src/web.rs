@@ -1,0 +1,288 @@
+//! The newer half of Spotify's services: Home, search, Browse, profiles, and everything that changes the library.
+use super::*;
+use librespot_protocol::playlist4_external as pl;
+use protobuf::MessageField;
+
+fn text(v: &Value) -> String {
+    v.as_str().unwrap_or_default().to_owned()
+}
+
+fn list(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
+}
+
+/// The kinds of things Rustify can open.
+fn opens(uri: &str) -> bool {
+    [":playlist:", ":album:", ":artist:"].iter().any(|k| uri.contains(k))
+}
+
+/// Home arrives as one long run of headings and cards.
+fn home(v: &Value) -> Vec<Shelf> {
+    let mut out: Vec<Shelf> = vec![];
+    for b in list(&v["body"]) {
+        let title = text(&b["text"]["title"]);
+        if b["component"]["id"] == "glue:sectionHeader" {
+            out.push(Shelf { title, cards: vec![] });
+        } else if let Some(s) = out.last_mut() {
+            let uri = b["metadata"]["uri"].as_str().or(b["target"]["uri"].as_str()).unwrap_or_default().to_owned();
+            if opens(&uri) {
+                s.cards.push(Card { round: uri.contains(":artist:"), uri, title, sub: plain(b["text"]["subtitle"].as_str().unwrap_or_default()), cover: short(b["images"]["main"]["uri"].as_str().unwrap_or_default()) });
+            }
+        }
+    }
+    out.retain(|s| !s.cards.is_empty());
+    out
+}
+
+fn item(uri: &str) -> pl::Item {
+    let attributes = pl::ItemAttributes { timestamp: Some(crate::app::unix_now() * 1000), ..Default::default() };
+    pl::Item { uri: Some(uri.into()), attributes: MessageField::some(attributes), ..Default::default() }
+}
+
+fn add(uris: &[String], first: bool) -> pl::Op {
+    let a = pl::Add { items: uris.iter().map(|u| item(u)).collect(), add_first: first.then_some(true), add_last: (!first).then_some(true), ..Default::default() };
+    pl::Op { kind: Some(EnumOrUnknown::new(pl::op::Kind::ADD)), add: MessageField::some(a), ..Default::default() }
+}
+
+fn rem(at: usize, uri: &str) -> pl::Op {
+    let bare = pl::Item { uri: Some(uri.into()), ..Default::default() };
+    let r = pl::Rem { from_index: Some(at as i32), length: Some(1), items: vec![bare], ..Default::default() };
+    pl::Op { kind: Some(EnumOrUnknown::new(pl::op::Kind::REM)), rem: MessageField::some(r), ..Default::default() }
+}
+
+fn describe(name: &str, desc: &str) -> pl::ListAttributes {
+    pl::ListAttributes { name: Some(name.into()), description: Some(desc.into()), ..Default::default() }
+}
+
+impl Back {
+    async fn get(&self, path: &str) -> Res<Value> {
+        let s = self.session()?;
+        Ok(serde_json::from_slice(&s.spclient().request_as_json(&http::Method::GET, path, None, None).await?)?)
+    }
+
+    pub(super) async fn home(&self) -> Res<Vec<Shelf>> {
+        let h = home(&self.get("/homeview/v1/home?platform=desktop").await?);
+        block_in_place(|| save("home.json", &h));
+        Ok(h)
+    }
+
+    /// Songs through Spotify's search; artists and albums follow from them, playlists from the library and Home.
+    pub(super) async fn find(&self, q: &str) -> Res<Found> {
+        let s = self.session()?;
+        let enc: String = q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else if b == b' ' { "+".into() } else { format!("%{b:02X}") }).collect();
+        let c = s.spclient().get_context(&format!("spotify:search:{enc}")).await?;
+        let uris: Vec<String> = c.pages.iter().flat_map(|p| &p.tracks).map(|t| t.uri().to_owned()).collect();
+        let tracks = self.tracks(&uris).await?;
+        let mut artists: Vec<(Named, usize)> = vec![];
+        let mut albums: Vec<Card> = vec![];
+        for t in &tracks {
+            for a in &t.artists {
+                match artists.iter_mut().find(|x| x.0.uri == a.uri) {
+                    Some(x) => x.1 += 1,
+                    None => artists.push((a.clone(), 1)),
+                }
+            }
+            if !albums.iter().any(|c| c.uri == t.album.uri) {
+                albums.push(Card { uri: t.album.uri.clone(), title: t.album.name.clone(), sub: t.artists.first().map(|a| a.name.clone()).unwrap_or_default(), cover: t.cover.clone(), round: false });
+            }
+        }
+        artists.sort_by_key(|(a, n)| std::cmp::Reverse((a.name.to_lowercase() == q, a.name.to_lowercase().starts_with(q), *n)));
+        artists.truncate(12);
+        let ids: Vec<String> = artists.into_iter().map(|a| a.0.uri).collect();
+        let faces = self.batch::<meta::Artist>(ExtensionKind::ARTIST_V4, &ids).await.unwrap_or_default();
+        let lib: Library = block_in_place(|| load("library.json")).unwrap_or_default();
+        let shown: Vec<Shelf> = block_in_place(|| load("home.json")).unwrap_or_default();
+        let mut playlists: Vec<Card> = lib.items.into_iter().filter(|i| i.kind == Kind::Playlist).map(|i| Card { uri: i.uri, title: i.title, sub: i.owner, cover: i.cover, round: false }).collect();
+        playlists.extend(shown.into_iter().flat_map(|s| s.cards).filter(|c| c.uri.contains(":playlist:")));
+        playlists.retain(|c| c.title.to_lowercase().contains(q));
+        let mut seen = std::collections::HashSet::new();
+        playlists.retain(|c| seen.insert(c.uri.clone()));
+        Ok(Found {
+            tracks,
+            artists: ids.iter().filter_map(|u| faces.get(u).map(|a| artist_card(u.clone(), a))).collect(),
+            albums,
+            playlists,
+        })
+    }
+
+    /// The Browse tiles, each with the cover of a song people find under that name. Looked up again once a week.
+    pub(super) async fn browse(&self) -> Res<Vec<Tile>> {
+        let file = dir().join("browse.json");
+        let fresh = std::fs::metadata(&file).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 7 * 86_400));
+        if fresh && let Some(t) = block_in_place(|| load("browse.json")) {
+            return Ok(t);
+        }
+        let mut out: Vec<Tile> = vec![];
+        for (name, color) in GENRES {
+            // one after the other: nobody is waiting for these
+            let found = self.find(&name.to_lowercase()).await?;
+            let cover = found.tracks.iter().map(|t| &t.cover).find(|c| !c.is_empty() && !out.iter().any(|t| t.cover == **c)).cloned().unwrap_or_default();
+            out.push(Tile { title: name.into(), color, cover });
+        }
+        block_in_place(|| save("browse.json", &out));
+        Ok(out)
+    }
+
+    /// Someone's profile: their picture and public playlists.
+    pub(super) async fn profile(&self, uri: &str) -> Res<Page> {
+        let id = uri.rsplit(':').next().unwrap_or_default();
+        let s = self.session()?;
+        let v: Value = serde_json::from_slice(&s.spclient().get_user_profile(id, Some(50), Some(20)).await?)?;
+        let of = |k: &str, round: bool| {
+            list(&v[k]).map(|p| Card { uri: text(&p["uri"]), title: text(&p["name"]), sub: if round { "Artist".into() } else { format!("By {}", text(&p["owner_name"])) }, cover: short(p["image_url"].as_str().unwrap_or_default()), round }).filter(|c| opens(&c.uri)).collect::<Vec<_>>()
+        };
+        let mut shelves = vec![Shelf { title: "Public playlists".into(), cards: of("public_playlists", false) }, Shelf { title: "Recently played artists".into(), cards: of("recently_played_artists", true) }];
+        shelves.retain(|s| !s.cards.is_empty());
+        Ok(Page::Artist(Artist { uri: uri.into(), name: text(&v["name"]), cover: short(v["image_url"].as_str().unwrap_or_default()), shelves, followers: v["followers_count"].as_u64().unwrap_or(0), label: "Profile".into(), ..Default::default() }))
+    }
+
+    /// Who is on a song, as (name, role).
+    pub(super) async fn credits(&self, uri: &str) -> Res<Vec<(String, String)>> {
+        use meta::artist_with_role::ArtistRole as R;
+        let t = self.batch::<meta::Track>(ExtensionKind::TRACK_V4, &[uri.to_owned()]).await?.remove(uri).ok_or("no such song")?;
+        let role = |r: R| match r {
+            R::ARTIST_ROLE_FEATURED_ARTIST => "Featured artist",
+            R::ARTIST_ROLE_REMIXER => "Remixer",
+            R::ARTIST_ROLE_ACTOR => "Actor",
+            R::ARTIST_ROLE_COMPOSER => "Composer",
+            R::ARTIST_ROLE_CONDUCTOR => "Conductor",
+            R::ARTIST_ROLE_ORCHESTRA => "Orchestra",
+            _ => "Main artist",
+        };
+        let mut out: Vec<(String, String)> = t.artist_with_role.iter().map(|a| (a.artist_name().to_owned(), role(a.role()).to_owned())).collect();
+        if !t.album.label().is_empty() {
+            out.push((t.album.label().to_owned(), "Label".into()));
+        }
+        Ok(out)
+    }
+
+    /// The playlist of similar music that belongs to a song, artist, album or playlist.
+    pub(super) async fn radio(&self, uri: &str) -> Res<String> {
+        let v = self.get(&format!("/inspiredby-mix/v2/seed_to_playlist/{uri}?response-format=json")).await?;
+        Ok(v["mediaItems"][0]["uri"].as_str().ok_or("no radio for this")?.to_owned())
+    }
+
+    // ---------- changes ----------
+
+    async fn change(&self, path: &str, base: Option<Vec<u8>>, ops: Vec<pl::Op>) -> Res<()> {
+        let s = self.session()?;
+        let info = pl::ChangeInfo { user: Some(s.username()), timestamp: Some(crate::app::unix_now() * 1000), ..Default::default() };
+        let delta = pl::Delta { base_version: base.clone(), ops, info: MessageField::some(info), ..Default::default() };
+        let c = pl::ListChanges { base_revision: base, deltas: vec![delta], want_resulting_revisions: Some(true), ..Default::default() };
+        s.spclient().request_with_protobuf(&http::Method::POST, path, None, &c).await?;
+        Ok(())
+    }
+
+    async fn content(&self, uri: &str) -> Res<(String, SelectedListContent)> {
+        let id = SpotifyId::from_base62(uri.rsplit(':').next().unwrap_or_default())?;
+        let list = SelectedListContent::parse_from_bytes(&self.session()?.spclient().get_playlist(&id).await?)?;
+        Ok((format!("/playlist/v2/playlist/{}/changes", id.to_base62()?), list))
+    }
+
+    pub(super) async fn add_to(&self, uri: &str, songs: &[String]) -> Res<()> {
+        let (path, l) = self.content(uri).await?;
+        self.change(&path, l.revision, vec![add(songs, false)]).await
+    }
+
+    pub(super) async fn take_from(&self, uri: &str, song: &str) -> Res<()> {
+        let (path, l) = self.content(uri).await?;
+        let at = l.contents.items.iter().position(|i| i.uri() == song).ok_or("it's not in there any more")?;
+        self.change(&path, l.revision.clone(), vec![rem(at, song)]).await
+    }
+
+    pub(super) async fn describe(&self, uri: &str, name: &str, desc: &str) -> Res<()> {
+        let (path, l) = self.content(uri).await?;
+        let state = pl::ListAttributesPartialState { values: MessageField::some(describe(name, desc)), ..Default::default() };
+        let u = pl::UpdateListAttributes { new_attributes: MessageField::some(state), ..Default::default() };
+        let op = pl::Op { kind: Some(EnumOrUnknown::new(pl::op::Kind::UPDATE_LIST_ATTRIBUTES)), update_list_attributes: MessageField::some(u), ..Default::default() };
+        self.change(&path, l.revision, vec![op]).await
+    }
+
+    pub(super) async fn create(&self, name: &str, songs: &[String]) -> Res<String> {
+        let s = self.session()?;
+        let req = pl::ListUpdateRequest { attributes: MessageField::some(describe(name, "")), ..Default::default() };
+        let r = s.spclient().request_with_protobuf(&http::Method::POST, "/playlist/v2/playlist", None, &req).await?;
+        let uri = pl::CreateListReply::parse_from_bytes(&r)?.uri().to_owned();
+        self.keep(&uri, true).await?;
+        if !songs.is_empty() {
+            self.add_to(&uri, songs).await?; // songs sent along with the name are ignored
+        }
+        Ok(uri)
+    }
+
+    /// Puts something into the library or takes it out. A playlist of one's own that's taken out is deleted, as in Spotify.
+    pub(super) async fn keep(&self, uri: &str, on: bool) -> Res<()> {
+        if !uri.contains(":playlist:") {
+            return self.mark(if uri.contains(":artist:") { "artist" } else { "collection" }, uri, on).await;
+        }
+        let s = self.session()?;
+        let root = SelectedListContent::parse_from_bytes(&s.spclient().get_rootlist(0, Some(1000)).await?)?;
+        let at = root.contents.items.iter().position(|i| i.uri() == uri);
+        let op = match (on, at) {
+            (true, None) => add(&[uri.to_owned()], true),
+            (false, Some(at)) => rem(at, uri),
+            _ => return Ok(()),
+        };
+        self.change(&format!("/playlist/v2/user/{}/rootlist/changes", s.username()), root.revision, vec![op]).await
+    }
+
+    /// Adds to or removes from one of the account's saved sets.
+    pub(super) async fn mark(&self, set: &str, uri: &str, on: bool) -> Res<()> {
+        let s = self.session()?;
+        let mut item = vec![];
+        wire::text(&mut item, 1, uri);
+        wire::int(&mut item, 2, crate::app::unix_now() as u64);
+        wire::int(&mut item, 3, !on as u64);
+        let mut body = vec![];
+        wire::text(&mut body, 1, &s.username());
+        wire::text(&mut body, 2, set);
+        wire::bytes(&mut body, 3, &item);
+        wire::text(&mut body, 4, &format!("{:016x}", crate::ui::id((uri, on, crate::app::unix_now()))));
+        s.spclient().request(&http::Method::POST, "/collection/v2/write", Some(collection_type()), Some(&body)).await?;
+        Ok(())
+    }
+
+    // ---------- listening together ----------
+
+    /// The Jam this account is in: its link and who's there. `start` opens one if there is none.
+    pub(super) async fn jam(&self, start: bool) -> Res<Jam> {
+        let v = self.get(if start { "/social-connect/v2/sessions/current_or_new?activate=true" } else { "/social-connect/v2/sessions/current" }).await?;
+        let pick = |a: &str, b: &str| v[a].as_str().or(v[b].as_str()).unwrap_or_default().to_owned();
+        let token = pick("join_session_token", "joinSessionToken");
+        let link = pick("join_session_url", "joinSessionUrl");
+        let link = if link.is_empty() && !token.is_empty() { format!("https://open.spotify.com/socialsession/{token}") } else { link };
+        let members = v["session_members"].as_array().or(v["sessionMembers"].as_array());
+        let people = members.into_iter().flatten().map(|m| m["display_name"].as_str().or(m["displayName"].as_str()).unwrap_or("Someone").to_owned()).collect();
+        if link.is_empty() { Err("no Jam link in the answer".into()) } else { Ok(Jam { id: pick("session_id", "sessionId"), link, people }) }
+    }
+
+    pub(super) async fn end_jam(&self, id: &str) -> Res<()> {
+        self.session()?.spclient().request(&http::Method::DELETE, &format!("/social-connect/v3/sessions/{id}"), None, None).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn home_is_read() {
+        let v = json!({"body": [
+            {"component": {"id": "glue:sectionHeader"}, "text": {"title": "One"}},
+            {"component": {"id": "glue2:card"}, "text": {"title": "A", "subtitle": "x &amp; y"}, "images": {"main": {"uri": "https://i.scdn.co/image/ab"}}, "metadata": {"uri": "spotify:artist:1"}},
+            {"component": {"id": "glue2:card"}, "text": {"title": "B"}, "metadata": {"uri": "spotify:show:1"}},
+            {"component": {"id": "glue:sectionHeader"}, "text": {"title": "Empty"}}]});
+        let h = home(&v);
+        assert_eq!((h.len(), h[0].cards.len(), h[0].cards[0].sub.as_str(), h[0].cards[0].cover.as_str(), h[0].cards[0].round), (1, 1, "x & y", "ab", true));
+    }
+
+    #[test]
+    fn changes_name_the_right_song() {
+        let (a, r) = (add(&["spotify:track:x".into()], false), rem(3, "spotify:track:y"));
+        assert!(a.add.add_last() && !a.add.add_first() && a.add.items[0].uri() == "spotify:track:x");
+        assert_eq!((r.rem.from_index(), r.rem.length(), r.rem.items[0].uri()), (3, 1, "spotify:track:y"));
+        assert!(!a.write_to_bytes().unwrap().is_empty() && !r.write_to_bytes().unwrap().is_empty());
+    }
+}

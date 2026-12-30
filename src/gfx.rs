@@ -127,6 +127,8 @@ pub struct Gfx {
     offscreen: Option<ID2D1Bitmap1>,
     dw: IDWriteFactory5,
     fonts: IDWriteFontCollection1,
+    /// Which font steps in for letters Figtree doesn't have.
+    others: IDWriteFontFallback,
     _loader: IDWriteInMemoryFontFileLoader,
     brush: ID2D1SolidColorBrush,
     stroke_style: ID2D1StrokeStyle1,
@@ -135,6 +137,9 @@ pub struct Gfx {
     icons: HashMap<&'static str, Vec<(ID2D1PathGeometry1, f32)>>,
     shadows: HashMap<(i32, i32, i32, i32), Shadow>,
     shadows_wanted: Vec<(i32, i32, i32, i32)>,
+    /// The blurred covers behind the lyrics: only this song's and the last one's.
+    soft: Vec<(String, ID2D1Bitmap1)>,
+    soft_wanted: Option<String>,
     frame: u64,
     pub scale: f32,
     pub size: (u32, u32),
@@ -166,6 +171,13 @@ impl Gfx {
             set.AddFontFile(&file)?;
             let fonts = dw.CreateFontCollectionFromFontSet(&set.CreateFontSet()?)?;
 
+            // Cyrillic, Greek and their neighbours in Segoe UI, whose strokes are as heavy as Figtree's; Windows chooses for the rest
+            let b = dw.CreateFontFallbackBuilder()?;
+            let ranges = [(0x0100, 0x058F), (0x1E00, 0x1FFF), (0x2DE0, 0x2DFF), (0xA640, 0xA69F)].map(|(first, last)| DWRITE_UNICODE_RANGE { first, last });
+            b.AddMapping(&ranges, &[w!("Segoe UI").as_ptr()], None, None, None, 1.0)?;
+            b.AddMappings(&dw.GetSystemFontFallback()?)?;
+            let others = b.CreateFontFallback()?;
+
             let brush = ctx.CreateSolidColorBrush(&WHITE.d2d(), None)?;
             let stroke_style = factory.CreateStrokeStyle(
                 &D2D1_STROKE_STYLE_PROPERTIES1 { lineJoin: D2D1_LINE_JOIN_MITER, miterLimit: 10.0, ..Default::default() },
@@ -188,6 +200,9 @@ impl Gfx {
                 icons: HashMap::new(),
                 shadows: HashMap::new(),
                 shadows_wanted: vec![],
+                soft: vec![],
+                soft_wanted: None,
+                others,
                 frame: 0,
                 scale: 1.0,
                 size: (0, 0),
@@ -302,6 +317,12 @@ impl Gfx {
                     self.shadows.insert(key, s);
                 }
             }
+            if let Some(key) = self.soft_wanted.take()
+                && let Ok(b) = self.bake_soft(&key)
+            {
+                self.soft.insert(0, (key, b));
+                self.soft.truncate(2);
+            }
             self.ctx.SetDpi(96.0 * self.scale, 96.0 * self.scale);
             self.ctx.Clear(Some(&BLACK.d2d()));
         }
@@ -337,7 +358,7 @@ impl Gfx {
         if self.shadows.len() > 60 {
             self.shadows.clear();
         }
-        Ok(!self.shadows_wanted.is_empty())
+        Ok(!self.shadows_wanted.is_empty() || self.soft_wanted.is_some())
     }
 
     // ---------- shapes ----------
@@ -398,6 +419,29 @@ impl Gfx {
                 } else {
                     self.ctx.FillRectangle(&r.d2d(), &b);
                 }
+            }
+        }
+    }
+
+    /// A smooth line through `pts` with its colour fading out below it, down to `floor`.
+    pub fn curve(&self, pts: &[(f32, f32)], floor: f32, c: Color) {
+        let (Some(first), Some(last)) = (pts.first(), pts.last()) else { return };
+        let mut d = format!("M{} {}", first.0, first.1);
+        for w in pts.windows(2) {
+            let m = (w[0].0 + w[1].0) / 2.0;
+            d += &format!(" C{m} {} {m} {} {} {}", w[0].1, w[1].1, w[1].0, w[1].1);
+        }
+        let top = pts.iter().fold(floor, |a, p| a.min(p.1));
+        let stops = [(0.0, c.a(0.45)), (1.0, c.a(0.0))].map(|(p, c)| D2D1_GRADIENT_STOP { position: p, color: c.d2d() });
+        unsafe {
+            if let Ok(area) = self.path(&format!("{d} L{} {floor} L{} {floor} Z", last.0, first.0))
+                && let Ok(col) = self.ctx.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED)
+                && let Ok(b) = self.ctx.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: 0.0, Y: top }, endPoint: Vector2 { X: 0.0, Y: floor } }, None, &col)
+            {
+                self.ctx.FillGeometry(&area, &b, None);
+            }
+            if let Ok(line) = self.path(&d) {
+                self.ctx.DrawGeometry(&line, self.paint(c), 2.0, &self.stroke_style);
             }
         }
     }
@@ -470,6 +514,43 @@ impl Gfx {
         }
     }
 
+    // ---------- the colour field behind the lyrics ----------
+
+    /// A cover blurred until only its colours are left, filling `r`. False until the picture is there.
+    pub fn soft_pic(&mut self, key: &str, r: Rect, alpha: f32) -> bool {
+        let Some((_, b)) = self.soft.iter().find(|s| s.0 == key) else {
+            if self.pics.contains_key(key) {
+                self.soft_wanted = Some(key.to_owned());
+            }
+            return false;
+        };
+        unsafe { self.ctx.DrawBitmap(b, Some(&r.d2d()), alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None) };
+        true
+    }
+
+    /// 96 dots across are plenty for something without edges, and it's done once per song.
+    unsafe fn bake_soft(&self, key: &str) -> Result<ID2D1Bitmap1> {
+        const N: f32 = 96.0;
+        unsafe {
+            let screen = self.ctx.GetTarget()?;
+            self.ctx.SetDpi(96.0, 96.0);
+            let small = self.blank(N as u32, N as u32, D2D1_BITMAP_OPTIONS_TARGET)?;
+            let out = self.blank(N as u32, N as u32, D2D1_BITMAP_OPTIONS_TARGET)?;
+            self.ctx.SetTarget(&small);
+            self.ctx.DrawBitmap(&self.pics[key].bmp, Some(&rect(0.0, 0.0, N, N).d2d()), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            self.ctx.Flush(None, None)?; // the blur reads it, so it has to be finished
+            let fx = self.ctx.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+            fx.SetInput(0, &small, true);
+            fx.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &14.0f32.to_le_bytes())?;
+            fx.SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &(D2D1_BORDER_MODE_HARD.0 as u32).to_le_bytes())?;
+            self.ctx.SetTarget(&out);
+            self.ctx.Clear(Some(&BLACK.d2d()));
+            self.ctx.DrawImage(&fx.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            self.ctx.SetTarget(&screen);
+            Ok(out)
+        }
+    }
+
     // ---------- text ----------
 
     /// Lays out text once and keeps it. `lines` 1 ends with an ellipsis; 0 wraps freely.
@@ -500,6 +581,7 @@ impl Gfx {
                 l.SetWordWrapping(if lines == 1 { DWRITE_WORD_WRAPPING_NO_WRAP } else { DWRITE_WORD_WRAPPING_WRAP })?;
                 // Figtree sets a touch wider than Spotify's font: this brings line widths together
                 let track = if weight == W::Black { -0.035 } else if size >= 20.0 { -0.018 } else { -0.008 };
+                l.cast::<IDWriteTextLayout2>()?.SetFontFallback(&self.others)?;
                 l.cast::<IDWriteTextLayout1>()?.SetCharacterSpacing(0.0, size * track, 0.0, all)?;
                 Ok(l)
             };
@@ -540,6 +622,33 @@ impl Gfx {
         unsafe {
             self.ctx.cast::<ID2D1RenderTarget>().unwrap().DrawTextLayout(Vector2 { X: x, Y: y }, &t.layout, self.paint(c), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT)
         }
+    }
+
+    /// Text that fills with colour as it's sung: everything before letter `from` is done, and the part up to `to` is `f` of the way.
+    pub fn draw_sung(&self, t: &TextBlock, x: f32, y: f32, (from, to, f): (u32, u32, f32), done: Color, rest: Color) {
+        let place = |at: u32, end: bool| unsafe {
+            let (mut px, mut py, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+            let _ = t.layout.HitTestTextPosition(at.saturating_sub(end as u32), end, &mut px, &mut py, &mut m);
+            (px, m.top, m.height)
+        };
+        let ((x0, top, h), (x1, ..)) = (place(from, false), place(to, true));
+        let (edge, soft) = (x + x0 + (x1 - x0).max(0.0) * f, 14.0);
+        self.draw_block(t, x, y, rest);
+        if top > 0.0 {
+            self.clip(rect(x - 8.0, y - 8.0, t.w + 32.0, top + 8.0));
+            self.draw_block(t, x, y, done);
+            self.unclip();
+        }
+        self.clip(rect(x - 8.0, y + top, edge + soft - x + 8.0, h + 8.0));
+        let stops = [(0.0, done), (1.0, done.a(0.0))].map(|(p, c)| D2D1_GRADIENT_STOP { position: p, color: c.d2d() });
+        unsafe {
+            if let Ok(col) = self.ctx.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED)
+                && let Ok(b) = self.ctx.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: edge - soft * (1.0 - f), Y: 0.0 }, endPoint: Vector2 { X: edge + soft * f, Y: 0.0 } }, None, &col)
+            {
+                self.ctx.cast::<ID2D1RenderTarget>().unwrap().DrawTextLayout(Vector2 { X: x, Y: y }, &t.layout, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+        }
+        self.unclip();
     }
 
     /// One line of text centred on `cy`, cut with an ellipsis at `maxw`. Returns its width.

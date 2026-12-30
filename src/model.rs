@@ -51,6 +51,9 @@ pub struct List {
     pub tracks: Vec<Arc<Track>>,
     /// How many songs it has; more than `tracks` while the rest is still arriving.
     pub total: usize,
+    /// Belongs to this account, so songs can be added and removed.
+    #[serde(default)]
+    pub mine: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
@@ -76,6 +79,34 @@ pub struct Artist {
     pub bio: String,
     pub top: Vec<Arc<Track>>,
     pub shelves: Vec<Shelf>,
+    #[serde(default)]
+    pub followers: u64,
+    /// "Artist", or "Profile" for people.
+    #[serde(default)]
+    pub label: String,
+}
+
+/// What the Browse page offers.
+pub const GENRES: [(&str, u32); 16] = [
+    ("Pop", 0x30775a), ("Hip-Hop", 0x6f3077), ("Rock", 0x6b7730), ("Dance/Electronic", 0x305677), ("Indie", 0x773041), ("R&B", 0x307734), ("Latin", 0x493077), ("Metal", 0x775d30),
+    ("Chill", 0x307772), ("Workout", 0x773068), ("Party", 0x537730), ("Focus", 0x303e77), ("Sleep", 0x773730), ("Jazz", 0x30774c), ("Classical", 0x603077), ("Gaming", 0x777530),
+];
+
+/// One coloured tile of the Browse page.
+#[derive(Clone, Serialize, Deserialize, Default, Debug)]
+pub struct Tile {
+    pub title: String,
+    pub color: u32,
+    pub cover: String,
+}
+
+/// A sung line. `words` holds when each word starts and ends, and where it stands in the text (in UTF-16 units).
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Line {
+    pub ms: u32,
+    pub end: u32,
+    pub text: String,
+    pub words: Vec<(u32, u32, u32, u32)>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -99,11 +130,24 @@ pub struct LibItem {
     pub kind: Kind,
     pub owner: String,
     pub cover: String,
+    #[serde(default)]
+    pub added: i64,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub mine: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
 pub struct Library {
     pub user: String,
+    /// The account's own address and picture.
+    #[serde(default)]
+    pub me: String,
+    #[serde(default)]
+    pub face: String,
+    #[serde(default)]
+    pub liked_pinned: bool,
     pub items: Vec<LibItem>,
     pub liked: Vec<String>,
 }
@@ -127,6 +171,25 @@ pub struct Settings {
     pub last_at: usize,
     pub last_ms: u32,
     pub last_ctx: Named,
+    /// 0 recents, 1 recently added, 2 by name, 3 by creator.
+    pub lib_sort: u8,
+    /// Pinned or unpinned here; Spotify's own pins count for everything else.
+    pub pins: std::collections::HashMap<String, bool>,
+    /// 0 list, 1 compact, 2 grid.
+    pub lib_view: u8,
+    /// 0 off, 1 quiet, 2 normal, 3 loud.
+    pub leveling: u8,
+    pub autoplay: bool,
+    pub eq_on: bool,
+    /// Decibels for each band of the equalizer.
+    pub eq: [f32; 6],
+    pub local_on: bool,
+    pub folders: Vec<String>,
+    pub startup: bool,
+    pub lyrics_size: f32,
+    pub lyrics_blur: bool,
+    /// Megabytes of covers kept on the disk.
+    pub cache_mb: u32,
 }
 
 impl Default for Settings {
@@ -148,6 +211,19 @@ impl Default for Settings {
             last_at: 0,
             last_ms: 0,
             last_ctx: Named::default(),
+            lib_sort: 0,
+            pins: Default::default(),
+            lib_view: 0,
+            leveling: 2,
+            autoplay: true,
+            eq_on: false,
+            eq: [0.0; 6],
+            local_on: false,
+            folders: vec![],
+            startup: false,
+            lyrics_size: 36.0,
+            lyrics_blur: true,
+            cache_mb: 400,
         }
     }
 }

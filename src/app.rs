@@ -1,5 +1,6 @@
 //! The app's state: what's open, what's playing, and what happens when something is clicked.
-use crate::backend::{Cmd, Ev};
+use crate::backend::{Cmd, Ev, Jam};
+use crate::sound::{LOCAL, is_local};
 use crate::model::*;
 use crate::ui::{Field, Ui, id, pic_key};
 use crate::player::Status;
@@ -15,6 +16,7 @@ pub enum Route {
     Page(String),
     Shelf(String, usize),
     Lyrics,
+    Settings,
     /// Getting Spotify's player running.
     Setup,
 }
@@ -36,7 +38,33 @@ pub enum Act {
     Repeat,
     Like(Arc<Track>),
     Queue(Arc<Track>),
+    /// Everything in a playlist or album.
+    QueueAll(String),
     Unqueue(usize),
+    Pin(String, bool),
+    Keep(String, bool),
+    AddTo(String, Vec<Arc<Track>>),
+    TakeFrom(String, Arc<Track>),
+    Create(String, Vec<Arc<Track>>),
+    Describe(String, String, String),
+    Radio(String),
+    Open(Sheet),
+    Close,
+    Jam(bool),
+    EndJam,
+    Leveling(u8),
+    /// The equalizer was changed; it's in the settings already.
+    Eq,
+    AddFolder,
+    DropFolder(usize),
+    Rescan,
+    Startup(bool),
+    ClearCache,
+    Import,
+    /// One of the equalizer's ready-made curves.
+    Curve([f32; 6]),
+    /// A line between groups of a menu.
+    Line,
     JumpQueue(usize),
     Copy(String),
     Login,
@@ -54,6 +82,19 @@ pub enum Act {
     Zoom(f32),
     Minimize,
     Maximize,
+}
+
+/// A small window over everything else.
+#[derive(Clone, Debug)]
+pub enum Sheet {
+    /// Choose playlists for these songs, next to the button that asked.
+    Pick(f32, f32, Vec<Arc<Track>>),
+    /// Name a new playlist that starts with these songs.
+    New(Vec<Arc<Track>>),
+    Rename(String),
+    Delete(String, String),
+    Credits(Arc<Track>),
+    Jam,
 }
 
 pub struct Player {
@@ -135,6 +176,25 @@ pub struct App {
     pub pick: usize,
     pub menu: Option<Menu>,
     pub toast: Option<(String, Instant)>,
+    pub sheet: Option<Sheet>,
+    /// The library's sort menu: its corner, and whether it just opened.
+    pub sort_menu: Option<(f32, f32, bool)>,
+    /// How tall the settings turned out last time.
+    pub settings_h: f32,
+    /// How far the lyrics were scrolled away from the song, and when.
+    pub look: (f32, Option<Instant>),
+    /// It opened in this very frame, so the click that opened it doesn't close it.
+    pub sheet_new: bool,
+    /// The two boxes such a window can have.
+    pub box_a: Field,
+    pub box_b: Field,
+    pub credits: HashMap<String, Vec<(String, String)>>,
+    pub jam: Option<Jam>,
+    pub home: Vec<Shelf>,
+    pub tiles: Vec<Tile>,
+    home_asked: Option<Instant>,
+    /// Play this as soon as it has arrived.
+    play_soon: Option<String>,
     pub p: Player,
     pub lib_filter: u8,
     pub lib_find: Field,
@@ -143,7 +203,7 @@ pub struct App {
     pub expanded: HashSet<String>,
     pub tints: HashMap<String, u32>,
     pics_asked: HashSet<String>,
-    pub lyrics: HashMap<String, Vec<(u32, String)>>,
+    pub lyrics: HashMap<String, Arc<Vec<Line>>>,
     lyrics_asked: HashSet<String>,
     pub acts: Vec<Act>,
     pub signed_in: bool,
@@ -189,6 +249,19 @@ impl App {
             pick: 0,
             menu: None,
             toast: None,
+            sheet: None,
+            sort_menu: None,
+            settings_h: 0.0,
+            look: (0.0, None),
+            sheet_new: false,
+            box_a: Field::default(),
+            box_b: Field::default(),
+            credits: HashMap::new(),
+            jam: None,
+            home: if demo { vec![] } else { load("home.json").unwrap_or_default() },
+            tiles: if demo { vec![] } else { load("browse.json").unwrap_or_default() },
+            home_asked: None,
+            play_soon: None,
             p: Player {
                 cur: None,
                 playing: false,
@@ -230,6 +303,7 @@ impl App {
             win: vec![],
             art: None,
         };
+        app.apply_pins();
         // back to the song from last time, paused where it was
         if let Some(t) = app.p.list.get(app.set.last_at).cloned() {
             app.p.arrange(app.set.last_at, app.set.shuffle, seed());
@@ -256,6 +330,10 @@ impl App {
                 (self.signed_in, self.need_login, self.waiting_login) = (true, false, false);
                 self.lib.user = user;
                 self.send(Cmd::Volume(self.set.volume));
+                self.send(Cmd::Home);
+                self.home_asked = Some(Instant::now());
+                self.send(Cmd::Browse);
+                self.send(Cmd::Jam(false));
                 if let Some(t) = self.p.cur.clone()
                     && self.lyrics_asked.insert(t.uri.clone())
                 {
@@ -276,18 +354,51 @@ impl App {
                     self.fetch(&i.uri);
                 }
                 self.lib = l;
+                self.apply_pins();
+            }
+            Ev::Home(h) => self.home = h,
+            Ev::Browse(t) => self.tiles = t,
+            Ev::Credits(uri, c) => drop(self.credits.insert(uri, c)),
+            Ev::Open(uri) => self.acts.push(Act::Go(Route::Page(uri))),
+            Ev::Jam(j) => self.jam = j,
+            Ev::Imported(p) => {
+                if let Some(v) = p.volume {
+                    self.acts.push(Act::Volume(v));
+                }
+                if let Some(on) = p.leveled
+                    && on != (self.set.leveling > 0)
+                {
+                    self.acts.push(Act::Leveling(if on { 2 } else { 0 }));
+                }
+                if let Some(on) = p.startup
+                    && on != self.set.startup
+                {
+                    self.acts.push(Act::Startup(on));
+                }
+                let n = self.lib.items.iter().filter(|i| i.pinned).count();
+                self.say(&format!("Imported your library, {n} pins and your sound settings"));
+            }
+            Ev::Folder(f) => {
+                if !self.set.folders.contains(&f) {
+                    self.set.folders.push(f);
+                    self.acts.push(Act::Rescan);
+                }
             }
             Ev::Page(p) => {
                 let uri = match &p {
                     Page::List(l) => l.uri.clone(),
                     Page::Artist(a) => a.uri.clone(),
                 };
+                let play = self.play_soon.as_ref() == Some(&uri) && self.play_soon.take().is_some();
                 if let Page::List(l) = &p
                     && let Some(i) = self.lib.items.iter_mut().find(|i| i.uri == uri && i.cover.is_empty())
                 {
                     i.cover = l.cover.clone();
                 }
-                self.pages.insert(uri, p);
+                self.pages.insert(uri.clone(), p);
+                if play {
+                    self.acts.push(Act::PlayList(uri));
+                }
             }
             Ev::Found(q, f) => {
                 self.found.insert(q, f);
@@ -331,8 +442,9 @@ impl App {
                         self.say("All set, music plays through Rustify now");
                         self.acts.push(Act::Go(Route::Home));
                     }
-                } else if self.player == Status::Ready {
-                    // it stopped; the song starts again from here on play
+                } else if self.player == Status::Ready && !self.p.cur.as_ref().is_some_and(|t| is_local(&t.uri)) {
+                    // it stopped or restarts; the song goes on from here once it's back
+                    self.soon = self.p.playing && matches!(s, Status::Working(_));
                     self.p.set_pos(self.p.pos());
                     (self.p.playing, self.p.loaded) = (false, false);
                 }
@@ -372,10 +484,11 @@ impl App {
                 }
             }
             Ev::Lyrics(uri, l) => {
-                self.lyrics.insert(uri, l);
+                self.lyrics.insert(uri, Arc::new(l));
             }
             Ev::Art(uri, bytes) => self.art = Some((uri, bytes)),
             Ev::Say(s) => self.say(&s),
+            Ev::Soloist(_) => {} // the backend keeps that one
         }
     }
 
@@ -393,6 +506,9 @@ impl App {
             return;
         }
         self.asked.insert(uri.to_owned(), Instant::now());
+        if uri == LOCAL {
+            return self.send(Cmd::Scan(self.set.folders.clone()));
+        }
         self.send(Cmd::Open(uri.to_owned()));
     }
 
@@ -408,7 +524,7 @@ impl App {
 
     fn start(&mut self, t: Arc<Track>, ms: u32) {
         if !self.running {
-            if self.player != Status::Ready && !self.demo {
+            if self.player != Status::Ready && !self.demo && !is_local(&t.uri) {
                 self.p.cur = Some(t);
                 self.p.set_pos(ms);
                 (self.p.playing, self.p.loaded) = (false, false);
@@ -434,7 +550,7 @@ impl App {
             }
         }
         // the list is almost over: similar songs follow, as in Spotify
-        if self.set.repeat == 0 && self.p.idx + 2 >= self.p.order.len() && self.p.more_after != self.p.list.len() {
+        if self.set.autoplay && self.set.repeat == 0 && !is_local(&self.p.ctx.uri) && self.p.ctx.uri != LOCAL && self.p.idx + 2 >= self.p.order.len() && self.p.more_after != self.p.list.len() {
             self.p.more_after = self.p.list.len();
             let recent = self.p.list.iter().rev().take(50).map(|t| t.uri.clone()).collect();
             self.send(Cmd::More(self.p.ctx.uri.clone(), recent));
@@ -541,8 +657,17 @@ impl App {
         self.set.last_ctx = self.p.ctx.clone();
     }
 
+    /// Something in the settings changed: keep it.
+    pub fn changed(&mut self) {
+        self.dirty_set = true;
+    }
+
     fn go(&mut self, r: Route, ui: &mut Ui) {
-        self.drop_open = false;
+        (self.sheet, self.drop_open) = (None, false);
+        if r == Route::Home && self.home_asked.is_some_and(|t| t.elapsed().as_secs() > 900) {
+            self.home_asked = Some(Instant::now());
+            self.send(Cmd::Home); // what's on it changes over the day
+        }
         self.field.focus = false;
         if let Route::Page(u) = &r {
             self.fetch(u);
@@ -577,8 +702,9 @@ impl App {
                         self.play_from(t, at, ctx)
                     }
                     _ => {
+                        self.asked.remove(&uri);
+                        self.play_soon = Some(uri.clone()); // it starts the moment it's here
                         self.fetch(&uri);
-                        self.say("Getting it ready, try again in a second");
                     }
                 }
             }
@@ -656,6 +782,138 @@ impl App {
                 self.p.queue.push_back(t);
                 self.say("Added to queue");
             }
+            Act::QueueAll(uri) => match self.tracks_of(&uri) {
+                Some((t, _)) if !t.is_empty() => {
+                    self.p.queue.extend(t);
+                    self.say("Added to queue");
+                }
+                _ => {
+                    self.fetch(&uri);
+                    self.say("Still loading, try again in a second");
+                }
+            },
+            Act::Pin(uri, on) => {
+                // shortcut: Spotify takes these without keeping them, so they live in Rustify; send them once a way that sticks is known
+                self.set.pins.insert(uri, on);
+                self.dirty_set = true;
+                self.apply_pins();
+            }
+            Act::Keep(uri, on) => {
+                if !on {
+                    self.lib.items.retain(|i| i.uri != uri);
+                } else if !self.lib.items.iter().any(|i| i.uri == uri)
+                    && let Some(i) = self.as_item(&uri)
+                {
+                    self.lib.items.insert(0, i);
+                }
+                self.say(if on { "Added to Your Library" } else { "Removed from Your Library" });
+                self.send(Cmd::Keep(uri, on));
+            }
+            Act::AddTo(uri, t) => {
+                if let Some(Page::List(l)) = self.pages.get_mut(&uri) {
+                    l.tracks.extend(t.iter().map(|t| Arc::new(Track { added: unix_now(), ..(**t).clone() })));
+                    l.total = l.tracks.len();
+                }
+                let name = self.lib.items.iter().find(|i| i.uri == uri).map_or("the playlist".to_owned(), |i| i.title.clone());
+                self.say(&format!("Added to {name}"));
+                self.send(Cmd::AddTo(uri, t.iter().map(|t| t.uri.clone()).collect()));
+            }
+            Act::TakeFrom(uri, t) => {
+                if let Some(Page::List(l)) = self.pages.get_mut(&uri)
+                    && let Some(i) = l.tracks.iter().position(|x| x.uri == t.uri)
+                {
+                    l.tracks.remove(i);
+                    l.total = l.tracks.len();
+                }
+                self.say("Removed from the playlist");
+                self.send(Cmd::TakeFrom(uri, t.uri.clone()));
+            }
+            Act::Create(name, t) => {
+                self.sheet = None;
+                self.send(Cmd::Create(name, t.iter().map(|t| t.uri.clone()).collect()));
+            }
+            Act::Describe(uri, name, desc) => {
+                self.sheet = None;
+                for i in self.lib.items.iter_mut().filter(|i| i.uri == uri) {
+                    i.title = name.clone();
+                }
+                if let Some(Page::List(l)) = self.pages.get_mut(&uri) {
+                    (l.title, l.desc) = (name.clone(), desc.clone());
+                }
+                self.send(Cmd::Describe(uri, name, desc));
+            }
+            Act::Radio(uri) => self.send(Cmd::Radio(uri)),
+            Act::Open(sheet) => {
+                (self.box_a, self.box_b) = Default::default();
+                match &sheet {
+                    Sheet::Rename(uri) => {
+                        if let Some(Page::List(l)) = self.pages.get(uri) {
+                            self.box_a.set(&l.title);
+                            self.box_b.set(&l.desc);
+                        } else if let Some(i) = self.lib.items.iter().find(|i| i.uri == *uri) {
+                            self.box_a.set(&i.title);
+                        }
+                    }
+                    Sheet::Credits(t) => self.send(Cmd::Credits(t.uri.clone())),
+                    _ => {}
+                }
+                self.unfocus();
+                self.box_a.focus = matches!(sheet, Sheet::Pick(..) | Sheet::New(_) | Sheet::Rename(_));
+                (self.sheet, self.sheet_new) = (Some(sheet), true);
+            }
+            Act::Close => self.sheet = None,
+            Act::Jam(start) => {
+                if start {
+                    self.send(Cmd::Jam(true));
+                }
+                self.act(Act::Open(Sheet::Jam), ui);
+            }
+            Act::EndJam => {
+                if let Some(j) = self.jam.take() {
+                    self.send(Cmd::EndJam(j.id));
+                }
+            }
+            Act::Leveling(n) => {
+                self.set.leveling = n;
+                self.dirty_set = true;
+                self.send(Cmd::Leveling(n));
+            }
+            Act::Eq => {
+                self.dirty_set = !ui.i.down;
+                self.send(Cmd::Eq(self.set.eq_on, self.set.eq));
+            }
+            Act::AddFolder => self.send(Cmd::PickFolder),
+            Act::DropFolder(i) => {
+                if i < self.set.folders.len() {
+                    self.set.folders.remove(i);
+                    self.act(Act::Rescan, ui);
+                }
+            }
+            Act::Rescan => {
+                self.dirty_set = true;
+                self.asked.remove(LOCAL);
+                self.fetch(LOCAL);
+            }
+            Act::Startup(on) => {
+                self.set.startup = on;
+                self.dirty_set = true;
+                self.send(Cmd::Startup(on));
+            }
+            Act::ClearCache => {
+                self.send(Cmd::ClearCache);
+                self.say("Saved covers were deleted");
+            }
+            Act::Import => {
+                self.set.pins.clear(); // Spotify's own pins again
+                self.dirty_set = true;
+                self.send(Cmd::Import);
+                self.say("Importing from Spotify");
+            }
+            Act::Curve(db) => {
+                (self.set.eq, self.set.eq_on) = (db, true);
+                self.act(Act::Eq, ui);
+            }
+            Act::Line => {}
             Act::Unqueue(i) => drop(self.p.queue.remove(i)),
             Act::JumpQueue(i) => {
                 self.p.idx = i.min(self.p.order.len().saturating_sub(1));
@@ -705,6 +963,32 @@ impl App {
             }
             a @ (Act::Full | Act::Quit | Act::Minimize | Act::Maximize | Act::Copy(_) | Act::Web(_)) => self.win.push(a),
         }
+    }
+
+    /// No box has the keyboard.
+    pub fn unfocus(&mut self) {
+        for f in [&mut self.field, &mut self.lib_find, &mut self.key, &mut self.box_a, &mut self.box_b] {
+            f.focus = false;
+        }
+        self.drop_open = false;
+    }
+
+    /// A page as a row of the library, for adding it before the next refresh brings it.
+    fn as_item(&self, uri: &str) -> Option<LibItem> {
+        Some(match self.pages.get(uri)? {
+            Page::List(l) => LibItem { uri: uri.into(), title: l.title.clone(), kind: l.kind, owner: l.owner.name.clone(), cover: l.cover.clone(), added: unix_now(), ..Default::default() },
+            Page::Artist(a) => LibItem { uri: uri.into(), title: a.name.clone(), kind: Kind::Artist, cover: a.cover.clone(), added: unix_now(), ..Default::default() },
+        })
+    }
+
+    fn apply_pins(&mut self) {
+        for i in &mut self.lib.items {
+            i.pinned = self.set.pins.get(&i.uri).copied().unwrap_or(i.pinned);
+        }
+    }
+
+    pub fn kept(&self, uri: &str) -> bool {
+        self.lib.items.iter().any(|i| i.uri == uri)
     }
 
     /// Keeps something opened from the search box in "Recent searches".

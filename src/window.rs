@@ -106,6 +106,9 @@ impl State {
             if i.keys.contains(&Key::Esc) {
                 app.lib_find = Field::default();
             }
+        } else if app.box_a.focus || app.box_b.focus {
+            let f = if app.box_a.focus { &mut app.box_a } else { &mut app.box_b };
+            f.edit(i, paste, copy);
         } else {
             for k in &i.keys {
                 let a = match k {
@@ -116,7 +119,7 @@ impl State {
                     Key::Down if i.ctrl => Act::Volume((app.set.volume - 0.1).max(0.0)),
                     Key::Char('S') => Act::Shuffle,
                     Key::Char('R') => Act::Repeat,
-                    Key::Esc if app.full && app.menu.is_none() => Act::Full,
+                    Key::Esc if app.full && app.menu.is_none() && app.sheet.is_none() => Act::Full,
                     _ => continue,
                 };
                 app.acts.push(a);
@@ -125,7 +128,8 @@ impl State {
         for k in &i.keys {
             match k {
                 Key::Char('L' | 'K') => {
-                    (app.field.focus, app.drop_open, app.lib_find.focus, app.key.focus) = (true, true, false, false);
+                    app.unfocus();
+                    (app.field.focus, app.drop_open) = (true, true);
                     (app.field.anchor, app.field.caret) = (0, app.field.text.len());
                 }
                 Key::Char('+') => app.acts.push(Act::Zoom(app.set.zoom + 0.05)),
@@ -174,6 +178,18 @@ pub fn shot(args: &[String]) -> Result<()> {
                         };
                     }
                     "browse" => acts.push(Act::Go(Route::Browse)),
+                    "settings" => {
+                        st.app.set.eq = [5.0, 2.0, -1.5, 0.0, 2.5, 4.0];
+                        st.app.set.eq_on = true;
+                        acts.push(Act::Go(Route::Settings));
+                    }
+                    "pick" => {
+                        let t = st.app.tracks_of("spotify:playlist:demo0").map_or(vec![], |t| t.0[..1].to_vec());
+                        st.app.acts.push(Act::Open(Sheet::Pick(600.0, 200.0, t)));
+                    }
+                    "new" => acts.push(Act::Open(Sheet::New(vec![]))),
+                    "jam" => acts.push(Act::Jam(true)),
+                    "sort" => st.app.sort_menu = Some((300.0, 180.0, true)),
                     "search" => acts.push(Act::Go(Route::Search("ar".into()))),
                     "lyrics" => acts.push(Act::Go(Route::Lyrics)),
                     "full" => st.app.full = true,

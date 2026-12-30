@@ -2,7 +2,7 @@
 <h1 align="center">Rustify</h1>
 <p align="center">A light Spotify player for Windows, written in Rust.</p>
 
-Rustify works the way Spotify's desktop app does, but draws everything itself with Direct2D instead of running a browser.
+Rustify plays your Spotify library with its own look, and draws everything itself with Direct2D instead of running a browser.
 
 ## Use it
 
@@ -24,9 +24,21 @@ Everything it keeps (login, Soloist and its key, pictures, recently played songs
 
 `Rustify.exe --demo` opens it with a made-up library and no account.
 
+## What it does
+
+- Your library with pins, sorting, and list, compact or grid view
+- Home, search and Browse, with album, artist and profile pages
+- Making, renaming and deleting playlists, and adding or removing songs
+- Lyrics that fill in word by word where the timing is known
+- A six-band equalizer with presets, volume levelling, and music files from your PC
+- Import of your library, pins and sound settings from the Spotify app
+- Jam: starting one and sharing its link (new, hardly tested)
+
+Pins you set in Rustify stay in Rustify.
+
 ## Not included
 
-Podcasts, music videos, other devices (Spotify Connect), friend activity, lossless audio, play counts, and creating or editing playlists.
+Podcasts, music videos, playing on other devices, friend activity, lossless audio, playlist folders and crossfade.
 
 ## Build it
 
@@ -36,4 +48,4 @@ Install [Rust](https://rustup.rs) with the Visual Studio C++ tools, then run `bu
 
 Rustify isn't made by or affiliated with Spotify. The sound comes from Spotify's official Soloist, which Rustify downloads from Spotify during setup and keeps up to date. Your library, search and lyrics come through [librespot](https://github.com/librespot-org/librespot), an unofficial library. Spotify doesn't approve it, so using it carries some risk for your account.
 
-Lyrics come from Spotify and [LRCLIB](https://lrclib.net). The font is [Figtree](https://github.com/erikdkennedy/figtree) (SIL Open Font License, see `assets`).
+Lyrics come from Spotify, [LRCLIB](https://lrclib.net) and NetEase. The font is [Figtree](https://github.com/erikdkennedy/figtree) (SIL Open Font License, see `assets`).

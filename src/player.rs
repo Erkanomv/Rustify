@@ -31,6 +31,8 @@ pub enum Do {
     Resume,
     Seek(u32),
     Volume(f32),
+    /// Evens out quiet and loud songs: 0 off, 1 quiet, 2 normal, 3 loud. Soloist restarts for it.
+    Leveling(u8),
     /// Drop the key and the pairing.
     Forget,
 }
@@ -148,7 +150,7 @@ impl Rules {
                 vec![cmd("play")]
             }
             Do::Seek(ms) => vec![json!({"type": "command", "command": "seek", "position_ms": ms})],
-            Do::Forget => vec![],
+            Do::Forget | Do::Leveling(_) => vec![],
             Do::Volume(v) => vec![json!({"type": "command", "command": "set_volume", "volume": (v.clamp(0.0, 1.0) * 100.0).round() as u32})],
         }
     }
@@ -352,10 +354,10 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn start(say: impl Fn(Ev) + Send + Sync + 'static, http: reqwest::Client, volume: f32) -> Player {
+    pub fn start(say: impl Fn(Ev) + Send + Sync + 'static, http: reqwest::Client, volume: f32, leveling: u8) -> Player {
         let (tx, rx) = mpsc::unbounded_channel();
         let begin = Arc::new(Notify::new());
-        tokio::spawn(run(rx, begin.clone(), say, http, volume));
+        tokio::spawn(run(rx, begin.clone(), say, http, volume, leveling));
         Player { tx, begin }
     }
 
@@ -452,7 +454,7 @@ fn tie(c: &tokio::process::Child) {
     }
 }
 
-async fn run(mut rx: mpsc::UnboundedReceiver<Do>, begin: Arc<Notify>, say: impl Fn(Ev), http: reqwest::Client, mut volume: f32) {
+async fn run(mut rx: mpsc::UnboundedReceiver<Do>, begin: Arc<Notify>, say: impl Fn(Ev), http: reqwest::Client, mut volume: f32, mut leveling: u8) {
     let mut wait = 1;
     loop {
         if !home().join("ready").exists() || !exe().exists() {
@@ -463,6 +465,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Do>, begin: Arc<Notify>, say: impl 
                     d = rx.recv() => match d {
                         None => return,
                         Some(Do::Volume(v)) => volume = v,
+                        Some(Do::Leveling(n)) => leveling = n,
                         Some(Do::Forget) => forget(),
                         Some(Do::Play(uri, ms)) => say(Ev::Paused(uri, ms)),
                         _ => {}
@@ -472,8 +475,10 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Do>, begin: Arc<Notify>, say: impl 
         }
         say(Ev::Player(Status::Working("Starting the player")));
         let started = Instant::now();
-        match session(&mut rx, &say, &mut volume).await {
+        let was = leveling;
+        match session(&mut rx, &say, &mut volume, &mut leveling).await {
             Ok(()) => return,
+            Err(_) if leveling != was => continue, // restarts at once with the new setting
             Err(e) => note(&format!("player stopped: {e}")),
         }
         if std::fs::remove_file(home().join("expired")).is_ok() {
@@ -496,6 +501,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Do>, begin: Arc<Notify>, say: impl 
                 d = rx.recv() => match d {
                     None => return,
                     Some(Do::Volume(v)) => volume = v,
+                        Some(Do::Leveling(n)) => leveling = n,
                     Some(Do::Forget) => { forget(); break }
                     Some(Do::Play(uri, ms)) => say(Ev::Paused(uri, ms)),
                     _ => {}
@@ -506,18 +512,22 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Do>, begin: Arc<Notify>, say: impl 
 }
 
 /// One run of Soloist, from start until it stops. Ok means Rustify is closing.
-async fn session(rx: &mut mpsc::UnboundedReceiver<Do>, say: &impl Fn(Ev), volume: &mut f32) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn session(rx: &mut mpsc::UnboundedReceiver<Do>, say: &impl Fn(Ev), volume: &mut f32, leveling: &mut u8) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (data, port) = (home().join("data"), home().join("data").join("ws.port"));
     let _ = std::fs::remove_file(&port);
     let mut child = hidden(exe())
         .args(["--device-name", "Rustify", "--integrator-name", "Rustify", "--ws", "127.0.0.1:0", "--cache-size", "1024"])
         .args(["--initial-volume", &((*volume * 100.0).round() as u32).to_string()])
+        .args(["--volume-normalization", ["off", "quiet", "normal", "loud"][*leveling as usize % 4]])
         .arg("--data-dir")
         .arg(&data)
         .arg("--cache-dir")
         .arg(home().join("cache"))
         .spawn()?;
     tie(&child);
+    if let Some(pid) = child.id() {
+        say(Ev::Soloist(pid));
+    }
     let port = loop {
         if let Some(p) = std::fs::read_to_string(&port).ok().and_then(|s| s.trim().parse::<u16>().ok()) {
             break p;
@@ -543,6 +553,11 @@ async fn session(rx: &mut mpsc::UnboundedReceiver<Do>, say: &impl Fn(Ev), volume
                 let Some(d) = d else { return Ok(()) };
                 match d {
                     Do::Volume(v) => *volume = v,
+                    Do::Leveling(n) if n != *leveling => {
+                        *leveling = n;
+                        child.kill().await?;
+                        return Err("restarting".into());
+                    }
                     Do::Forget => {
                         child.kill().await?;
                         forget();
@@ -704,7 +719,7 @@ mod tests {
         let http = reqwest::Client::new();
         let p = {
             let _in = rt.enter();
-            Player::start(move |e| drop(tx.send(e)), http.clone(), 0.0)
+            Player::start(move |e| drop(tx.send(e)), http.clone(), 0.0, 2)
         };
         let t = Instant::now();
         let until = |what: &str, secs: u64, f: &dyn Fn(&Ev) -> bool| {
