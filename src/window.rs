@@ -63,6 +63,27 @@ impl State {
         let dt = if self.ui.more { dt.min(0.05) } else { 1.0 / 60.0 };
         self.due = self.due.saturating_sub(1);
         self.app.now = unix_now();
+        self.news();
+        self.keys();
+        self.ui.begin(dt);
+        self.hot = views::draw(&mut self.app, &mut self.ui);
+        let acted = !self.app.acts.is_empty();
+        self.app.run(&mut self.ui);
+        if acted {
+            self.due = 2;
+        }
+        self.ui.end()
+    }
+
+    /// While minimised nothing is drawn, but songs follow each other and the media keys work.
+    fn doze(&mut self) {
+        self.news();
+        self.app.run(&mut self.ui);
+        self.last = Instant::now();
+    }
+
+    /// What the backend reports, and what was pressed on the keyboard's media keys or in LyricDrop.
+    fn news(&mut self) {
         while let Ok(e) = self.rx.try_recv() {
             self.app.on(e, &mut self.ui);
         }
@@ -77,15 +98,6 @@ impl State {
             };
             self.app.acts.push(a);
         }
-        self.keys();
-        self.ui.begin(dt);
-        self.hot = views::draw(&mut self.app, &mut self.ui);
-        let acted = !self.app.acts.is_empty();
-        self.app.run(&mut self.ui);
-        if acted {
-            self.due = 2;
-        }
-        self.ui.end()
     }
 
     /// Typing goes to the focused box; without one, Spotify's shortcuts apply.
@@ -188,7 +200,9 @@ pub fn shot(args: &[String]) -> Result<()> {
                         st.app.acts.push(Act::Open(Sheet::Pick(600.0, 200.0, t)));
                     }
                     "new" => acts.push(Act::Open(Sheet::New(vec![]))),
-                    "jam" => acts.push(Act::Jam(true)),
+                    "jam" => acts.push(Act::Jam(opt("--start", "yes") == "yes")),
+                    "banner" => acts.push(u("playlist:demo0")),
+                    "custom" => st.app.lib_drag = Some("spotify:playlist:demo6".into()),
                     "sort" => st.app.sort_menu = Some((300.0, 180.0, true)),
                     "search" => acts.push(Act::Go(Route::Search("ar".into()))),
                     "lyrics" => acts.push(Act::Go(Route::Lyrics)),
@@ -248,13 +262,23 @@ fn state(g: Gfx, demo: bool, wake: impl Fn() + Send + Sync + Clone + 'static) ->
 // ---------- the real window ----------
 
 /// `away` puts the window outside every screen and never takes the focus, for testing while someone uses the PC.
-pub fn run(demo: bool, away: bool) -> Result<()> {
+/// `again` is the start right after an update: the old program may take a moment to go.
+pub fn run(demo: bool, away: bool, again: bool) -> Result<()> {
     unsafe {
         // LyricDrop looks for a player with "Spotify" in its id; the demo stays out of its way
         SetCurrentProcessExplicitAppUserModelID(if demo { w!("Rustify.Demo") } else { w!("Rustify.Spotify") })?;
         let name = if demo { w!("RustifyDemo") } else { w!("Rustify") };
-        let _one = CreateMutexW(None, false, name)?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let one = || -> Result<_> { Ok((CreateMutexW(None, false, name)?, GetLastError() == ERROR_ALREADY_EXISTS)) };
+        let mut lock = one()?;
+        for _ in 0..100 {
+            if !again || !lock.1 {
+                break;
+            }
+            let _ = CloseHandle(lock.0);
+            std::thread::sleep(Duration::from_millis(100));
+            lock = one()?;
+        }
+        if lock.1 {
             if let Ok(h) = FindWindowW(CLASS, name) {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
                 let _ = PostMessageW(Some(h), SHOW, WPARAM(0), LPARAM(0));
@@ -336,11 +360,7 @@ unsafe fn tick(hwnd: HWND) -> Result<()> {
         let asleep = IsIconic(hwnd).as_bool();
         let Some((acts, cursor, title)) = with(|s| -> Result<_> {
             if asleep {
-                // hidden: no drawing, but songs still follow each other
-                while let Ok(e) = s.rx.try_recv() {
-                    s.app.on(e, &mut s.ui);
-                }
-                s.last = Instant::now();
+                s.doze();
             } else if let Err(e) = s.frame() {
                 // the graphics card went away (driver update, sleep): build everything again
                 if ![0x887A0005u32, 0x887A0007, 0x8899000C].contains(&(e.code().0 as u32)) {
@@ -400,6 +420,13 @@ unsafe fn tick(hwnd: HWND) -> Result<()> {
                     });
                 }
                 Act::Full => full(hwnd),
+                Act::Restart => {
+                    if let Ok(exe) = std::env::current_exe()
+                        && std::process::Command::new(exe).arg("--restart").spawn().is_ok()
+                    {
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
                 Act::Web(url) => {
                     let url: Vec<u16> = url.encode_utf16().chain([0]).collect();
                     ShellExecuteW(None, w!("open"), PCWSTR(url.as_ptr()), None, None, SW_SHOWNORMAL);
@@ -758,6 +785,34 @@ mod tests {
     use super::*;
 
     /// Thousands of random clicks, scrolls and keys on a copy that only draws into memory: nothing may crash or crawl.
+    #[test]
+    fn media_keys_work_while_minimised() {
+        let mut st = state(Gfx::new().unwrap(), true, || {});
+        let until = |st: &mut State, f: &dyn Fn(&App) -> bool| {
+            for _ in 0..200 {
+                st.doze();
+                if f(&st.app) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("nothing happened");
+        };
+        until(&mut st, &|a| a.signed_in);
+        st.app.acts.push(Act::Go(Route::Page("spotify:playlist:demo0".into())));
+        until(&mut st, &|a| a.tracks_of("spotify:playlist:demo0").is_some());
+        acts_play(&mut st.app);
+        until(&mut st, &|a| a.p.playing);
+        let song = |a: &App| a.p.cur.as_ref().unwrap().uri.clone();
+        let first = song(&st.app);
+        smtc::press(smtc::Press::Next);
+        until(&mut st, &|a| song(a) != first);
+        smtc::press(smtc::Press::Pause);
+        until(&mut st, &|a| !a.p.playing);
+        smtc::press(smtc::Press::Prev);
+        until(&mut st, &|a| song(a) == first);
+    }
+
     #[test]
     fn random_use() {
         unsafe {

@@ -3,7 +3,8 @@
 //! output is turned down until nobody can hear it, and the shaped copy plays instead.
 use crate::backend::Ev;
 use crate::model::{Named, Track};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
@@ -297,6 +298,52 @@ pub fn is_local(uri: &str) -> bool {
     uri.starts_with("local:")
 }
 
+/// A file somebody added to a Spotify playlist that hasn't been found on this PC.
+pub fn is_gone(uri: &str) -> bool {
+    uri.starts_with("spotify:local:")
+}
+
+/// What a playlist says about a local file: `spotify:local:Artist:Album:Title:seconds`.
+pub fn told(uri: &str, added: i64) -> Track {
+    let mut p = uri.split(':').skip(2).map(plain);
+    let mut next = || p.next().unwrap_or_default();
+    let (artist, album, title, secs) = (next(), next(), next(), next());
+    Track { uri: uri.into(), title, artists: vec![Named { name: artist, uri: String::new() }], album: Named { name: album, uri: String::new() }, ms: secs.parse::<u32>().unwrap_or(0).saturating_mul(1000), added, ..Default::default() }
+}
+
+/// `%C3%A4+b` as `ä b`.
+fn plain(s: &str) -> String {
+    let (b, mut out, mut i) = (s.as_bytes(), vec![], 0);
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| s.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(hex.unwrap_or(if b[i] == b'+' { b' ' } else { b[i] }));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The files on this PC by title, so playlists find theirs.
+pub type Files = HashMap<String, Vec<Arc<Track>>>;
+
+fn bare(s: &str) -> String {
+    s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+pub fn by_title(files: &[Arc<Track>]) -> Files {
+    let mut m = Files::new();
+    for f in files {
+        m.entry(bare(&f.title)).or_default().push(f.clone());
+    }
+    m
+}
+
+/// The same title and length, and the same artist where both name one.
+pub fn found(files: &Files, t: &Track) -> Option<Arc<Track>> {
+    let artist = |t: &Track| t.artists.first().map(|a| bare(&a.name)).filter(|a| !a.is_empty() && a != "unknownartist");
+    let f = files.get(&bare(&t.title))?.iter().find(|f| f.ms.abs_diff(t.ms) <= 2500 && (artist(f).is_none() || artist(t).is_none() || artist(f) == artist(t)))?;
+    Some(Arc::new(Track { added: t.added, ..(**f).clone() }))
+}
+
 fn path_of(uri: &str) -> &Path {
     Path::new(uri.strip_prefix("local:").unwrap_or(uri))
 }
@@ -572,6 +619,18 @@ mod tests {
 
     fn tone(hz: f32, n: usize, a: f32) -> Vec<f32> {
         (0..n).flat_map(|i| [(i as f32 / 48_000.0 * hz * std::f32::consts::TAU).sin() * a; 2]).collect()
+    }
+
+    #[test]
+    fn files_in_playlists_are_found() {
+        let t = told("spotify:local:J%C3%B6rg+B:An+Album:My+Song%21:200", 7);
+        assert_eq!((t.title.as_str(), t.artist_line().as_str(), t.album.name.as_str(), t.ms, t.added), ("My Song!", "J\u{f6}rg B", "An Album", 200_000, 7));
+        let file = |title: &str, artist: &str, ms| Arc::new(Track { uri: format!("local:{artist}"), title: title.into(), artists: vec![Named { name: artist.into(), uri: String::new() }], ms, ..Default::default() });
+        let all = |f: &[Arc<Track>]| found(&by_title(f), &t).map(|t| (t.uri.clone(), t.added));
+        assert_eq!(all(&[file("my song", "Other", 200_000), file("My Song", "J\u{f6}rg B", 201_400)]), Some(("local:J\u{f6}rg B".into(), 7)));
+        assert_eq!(all(&[file("My Song", "Unknown artist", 200_400)]), Some(("local:Unknown artist".into(), 7)));
+        assert_eq!(all(&[file("My Song", "J\u{f6}rg B", 260_000)]), None);
+        assert_eq!(told("spotify:local:::%zz:x", 0).title, "%zz");
     }
 
     #[test]

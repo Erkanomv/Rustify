@@ -1736,8 +1736,9 @@ dependencies = [
 
 [[package]]
 name = "rustify"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "flate2",
  "futures-util",
  "http",
  "librespot-core",
@@ -1749,6 +1750,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-tungstenite",
  "windows 0.62.2",

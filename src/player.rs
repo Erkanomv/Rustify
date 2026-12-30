@@ -31,10 +31,19 @@ pub enum Do {
     Resume,
     Seek(u32),
     Volume(f32),
-    /// Evens out quiet and loud songs: 0 off, 1 quiet, 2 normal, 3 loud. Soloist restarts for it.
-    Leveling(u8),
+    /// Soloist restarts for these.
+    Tune(Tune),
     /// Drop the key and the pairing.
     Forget,
+}
+
+/// What Soloist only reads when it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Tune {
+    /// Evens out quiet and loud songs: 0 off, 1 quiet, 2 normal, 3 loud.
+    pub leveling: u8,
+    /// Seconds in which one song blends into the next, 0 to 12.
+    pub fade: u8,
 }
 
 const HOME: &str = "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip";
@@ -79,6 +88,10 @@ struct Rules {
     outside: bool,
     /// When Soloist's own shuffle and repeat were last switched off.
     plain: Option<Instant>,
+    /// How long songs blend, in milliseconds: the next one starts that much early.
+    fade: u32,
+    /// Its queue has been seen once, so whatever is new from now on was added by somebody.
+    seen: bool,
 }
 
 fn cmd(name: &str) -> Value {
@@ -96,7 +109,7 @@ impl Rules {
     }
 
     fn near_end(&self, now: Instant) -> bool {
-        self.len > 0 && self.pos(now) + 3000 >= self.len
+        self.len > 0 && self.pos(now) + 3000 + self.fade >= self.len
     }
 
     fn wish(&mut self, d: Do, now: Instant) -> Vec<Value> {
@@ -133,6 +146,11 @@ impl Rules {
                 self.ctx.clear(); // unknown until Soloist says so again
                 out
             }
+            // a friend added it over there, so it's in place already
+            Do::Queue(uri) if self.queued.is_none() && self.waiting.is_none() && self.line.first() == Some(&uri) => {
+                self.queued = Some(uri);
+                vec![]
+            }
             Do::Queue(uri) => {
                 // with leftovers in the line it would come too late: the end of the song starts it instead
                 if self.queued.is_some() || self.waiting.is_some() || !self.line.is_empty() || uri == self.real {
@@ -150,7 +168,7 @@ impl Rules {
                 vec![cmd("play")]
             }
             Do::Seek(ms) => vec![json!({"type": "command", "command": "seek", "position_ms": ms})],
-            Do::Forget | Do::Leveling(_) => vec![],
+            Do::Forget | Do::Tune(_) => vec![],
             Do::Volume(v) => vec![json!({"type": "command", "command": "set_volume", "volume": (v.clamp(0.0, 1.0) * 100.0).round() as u32})],
         }
     }
@@ -262,7 +280,12 @@ impl Rules {
             "device_changed" => self.active = v["is_active"] == true,
             "context_changed" => self.ctx = uri(&v["context"]),
             "queue_changed" => {
-                self.line = v["upcoming"].as_array().into_iter().flatten().filter(|x| x["source"] == "queue").map(|x| uri(&x["item"])).collect();
+                let line: Vec<String> = v["upcoming"].as_array().into_iter().flatten().filter(|x| x["source"] == "queue").map(|x| uri(&x["item"])).collect();
+                if self.seen && self.waiting.is_none() {
+                    // in a Jam, or from a phone: it joins Rustify's own queue
+                    ev.extend(line.iter().filter(|u| !self.line.contains(u) && self.queued.as_ref() != Some(u)).map(|u| Ev::Added(u.clone())));
+                }
+                (self.line, self.seen) = (line, true);
             }
             "track_changed" => {
                 self.song(&uri(&v["item"]), now, &mut ev, &mut out);
@@ -354,10 +377,10 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn start(say: impl Fn(Ev) + Send + Sync + 'static, http: reqwest::Client, volume: f32, leveling: u8) -> Player {
+    pub fn start(say: impl Fn(Ev) + Send + Sync + 'static, http: reqwest::Client, volume: f32, tune: Tune) -> Player {
         let (tx, rx) = mpsc::unbounded_channel();
         let begin = Arc::new(Notify::new());
-        tokio::spawn(run(rx, begin.clone(), say, http, volume, leveling));
+        tokio::spawn(run(rx, begin.clone(), say, http, volume, tune));
         Player { tx, begin }
     }
 
@@ -433,6 +456,28 @@ async fn install(http: &reqwest::Client) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+/// Crossfade has no switch on Soloist's command line. It reads the same line from its settings as the Spotify app does.
+fn blend(data: &std::path::Path, secs: u8) {
+    for f in std::fs::read_dir(data.join("settings").join("Users")).into_iter().flatten().flatten().map(|d| d.path().join("prefs")) {
+        let Ok(old) = std::fs::read_to_string(&f) else { continue };
+        let Some(new) = blended(&old, secs) else { continue };
+        let tmp = f.with_extension("rustify");
+        if std::fs::write(&tmp, new).and_then(|_| std::fs::rename(&tmp, &f)).is_err() {
+            note("crossfade: the setting couldn't be written");
+        }
+    }
+}
+
+/// None when there's nothing to change.
+fn blended(old: &str, secs: u8) -> Option<String> {
+    if secs == 0 && !old.contains("audio.crossfade_v2=") {
+        return None;
+    }
+    let mut s: String = old.lines().filter(|l| !l.starts_with("audio.crossfade")).map(|l| format!("{l}\n")).collect();
+    s += &format!("audio.crossfade_v2={}\naudio.crossfade.time_v2={}\n", secs > 0, secs as u32 * 1000);
+    Some(s)
+}
+
 /// Windows ends Soloist together with Rustify, even after a crash.
 fn tie(c: &tokio::process::Child) {
     use windows::Win32::Foundation::HANDLE;
@@ -454,7 +499,7 @@ fn tie(c: &tokio::process::Child) {
     }
 }
 
-async fn run(mut rx: mpsc::UnboundedReceiver<Do>, begin: Arc<Notify>, say: impl Fn(Ev), http: reqwest::Client, mut volume: f32, mut leveling: u8) {
+async fn run(mut rx: mpsc::UnboundedReceiver<Do>, begin: Arc<Notify>, say: impl Fn(Ev), http: reqwest::Client, mut volume: f32, mut tune: Tune) {
     let mut wait = 1;
     loop {
         if !home().join("ready").exists() || !exe().exists() {
@@ -465,7 +510,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Do>, begin: Arc<Notify>, say: impl 
                     d = rx.recv() => match d {
                         None => return,
                         Some(Do::Volume(v)) => volume = v,
-                        Some(Do::Leveling(n)) => leveling = n,
+                        Some(Do::Tune(n)) => tune = n,
                         Some(Do::Forget) => forget(),
                         Some(Do::Play(uri, ms)) => say(Ev::Paused(uri, ms)),
                         _ => {}
@@ -475,10 +520,10 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Do>, begin: Arc<Notify>, say: impl 
         }
         say(Ev::Player(Status::Working("Starting the player")));
         let started = Instant::now();
-        let was = leveling;
-        match session(&mut rx, &say, &mut volume, &mut leveling).await {
+        let was = tune;
+        match session(&mut rx, &say, &mut volume, &mut tune).await {
             Ok(()) => return,
-            Err(_) if leveling != was => continue, // restarts at once with the new setting
+            Err(_) if tune != was => continue, // restarts at once with the new setting
             Err(e) => note(&format!("player stopped: {e}")),
         }
         if std::fs::remove_file(home().join("expired")).is_ok() {
@@ -501,7 +546,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Do>, begin: Arc<Notify>, say: impl 
                 d = rx.recv() => match d {
                     None => return,
                     Some(Do::Volume(v)) => volume = v,
-                        Some(Do::Leveling(n)) => leveling = n,
+                        Some(Do::Tune(n)) => tune = n,
                     Some(Do::Forget) => { forget(); break }
                     Some(Do::Play(uri, ms)) => say(Ev::Paused(uri, ms)),
                     _ => {}
@@ -512,13 +557,14 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Do>, begin: Arc<Notify>, say: impl 
 }
 
 /// One run of Soloist, from start until it stops. Ok means Rustify is closing.
-async fn session(rx: &mut mpsc::UnboundedReceiver<Do>, say: &impl Fn(Ev), volume: &mut f32, leveling: &mut u8) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn session(rx: &mut mpsc::UnboundedReceiver<Do>, say: &impl Fn(Ev), volume: &mut f32, tune: &mut Tune) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (data, port) = (home().join("data"), home().join("data").join("ws.port"));
     let _ = std::fs::remove_file(&port);
+    blend(&data, tune.fade);
     let mut child = hidden(exe())
         .args(["--device-name", "Rustify", "--integrator-name", "Rustify", "--ws", "127.0.0.1:0", "--cache-size", "1024"])
         .args(["--initial-volume", &((*volume * 100.0).round() as u32).to_string()])
-        .args(["--volume-normalization", ["off", "quiet", "normal", "loud"][*leveling as usize % 4]])
+        .args(["--volume-normalization", ["off", "quiet", "normal", "loud"][tune.leveling as usize % 4]])
         .arg("--data-dir")
         .arg(&data)
         .arg("--cache-dir")
@@ -545,7 +591,7 @@ async fn session(rx: &mut mpsc::UnboundedReceiver<Do>, say: &impl Fn(Ev), volume
     };
     let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}")).await?;
     let (mut to, mut from) = ws.split();
-    let mut r = Rules::default();
+    let mut r = Rules { fade: tune.fade as u32 * 1000, ..Default::default() };
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         let send = tokio::select! {
@@ -553,8 +599,8 @@ async fn session(rx: &mut mpsc::UnboundedReceiver<Do>, say: &impl Fn(Ev), volume
                 let Some(d) = d else { return Ok(()) };
                 match d {
                     Do::Volume(v) => *volume = v,
-                    Do::Leveling(n) if n != *leveling => {
-                        *leveling = n;
+                    Do::Tune(n) if n != *tune => {
+                        *tune = n;
                         child.kill().await?;
                         return Err("restarting".into());
                     }
@@ -618,6 +664,25 @@ mod tests {
         r.news(&song(uri), 0, now);
         let (ev, _) = r.news(&status("playing"), 0, now);
         assert!(matches!(&ev[..], [Ev::Playing(u, 0)] if u == uri));
+    }
+
+    #[test]
+    fn crossfade_is_the_only_setting_that_changes() {
+        assert_eq!(blended("a=1\n", 0), None);
+        let on = blended("a=1\naudio.crossfade_migrated_to_ps=true\nb=2\n", 5).unwrap();
+        assert_eq!(on, "a=1\nb=2\naudio.crossfade_v2=true\naudio.crossfade.time_v2=5000\n");
+        assert_eq!(blended(&on, 0).unwrap(), "a=1\nb=2\naudio.crossfade_v2=false\naudio.crossfade.time_v2=0\n");
+    }
+
+    #[test]
+    fn songs_friends_add_join_the_queue() {
+        let (mut r, t) = (Rules::default(), Instant::now());
+        started(&mut r, "a", t);
+        assert!(r.news(&line(&["left over"]), 0, t).0.is_empty()); // from before
+        r.news(&line(&[]), 0, t);
+        assert!(matches!(&r.news(&line(&["x"]), 0, t).0[..], [Ev::Added(u)] if u == "x"));
+        assert!(r.wish(Do::Queue("x".into()), t).is_empty()); // it waits there already
+        assert!(matches!(&r.news(&song("x"), 0, t + after(100)).0[..], [Ev::Advanced(u)] if u == "x"));
     }
 
     fn after(s: u64) -> Duration {
@@ -719,7 +784,7 @@ mod tests {
         let http = reqwest::Client::new();
         let p = {
             let _in = rt.enter();
-            Player::start(move |e| drop(tx.send(e)), http.clone(), 0.0, 2)
+            Player::start(move |e| drop(tx.send(e)), http.clone(), 0.0, Tune { leveling: 2, fade: 0 })
         };
         let t = Instant::now();
         let until = |what: &str, secs: u64, f: &dyn Fn(&Ev) -> bool| {

@@ -51,7 +51,7 @@ async fn netease(http: &reqwest::Client, t: &Track) -> Res<Vec<Line>> {
 }
 
 /// Lower case letters and digits only, without what's in brackets or after a dash.
-fn norm(s: &str) -> String {
+pub fn norm(s: &str) -> String {
     let s = s.split(['(', '[']).next().unwrap_or_default().split(" - ").next().unwrap_or_default();
     s.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
 }

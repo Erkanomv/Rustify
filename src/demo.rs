@@ -31,6 +31,7 @@ fn track(i: usize) -> Track {
         explicit: i % 5 == 0,
         cover: format!("demo:{a}"),
         added: crate::app::unix_now() - (i as i64 + 1) * 90_000,
+        plays: 0,
     }
 }
 
@@ -47,14 +48,15 @@ fn list(uri: &str) -> Page {
             name: ARTISTS[n % 8].into(),
             cover: format!("demo:{}", n + 20),
             bio: "A made-up band for trying Rustify out. They formed in a harbor town, wrote three albums about the weather and still rehearse above a bakery.".into(),
-            top: (0..24).filter(|i| i * 7 % 8 == n).chain(0..8).take(10).map(|i| Arc::new(track(i))).collect(),
+            top: (0..24).filter(|i| i * 7 % 8 == n).chain(0..8).take(10).map(|i| Arc::new(Track { plays: 48_213_907 / (i as u64 + 1), ..track(i) })).collect(),
             shelves: vec![Shelf { title: "Albums".into(), cards: cards(1) }, Shelf { title: "Singles and EPs".into(), cards: cards(3) }, Shelf { title: "Similar artists".into(), cards: others }],
             followers: 0,
             label: "Artist".into(),
+            header: if n % 2 == 1 { format!("demo:{}", n + 60) } else { String::new() },
         });
     }
     let album = uri.contains(":album:");
-    let tracks = if uri == LIKED { some(0, 60) } else if album { (0..12).map(|i| { let mut t = track(n + i * 8); t.artists.truncate(1); t.artists[0] = Named { name: ARTISTS[n % 8].into(), uri: format!("spotify:artist:demo{n}") }; t.title = SONGS[(n + i * 5) % 24].into(); Arc::new(t) }).collect() } else { some(n * 3, 40) };
+    let tracks = if uri == LIKED { some(0, 60) } else if album { (0..12).map(|i| { let mut t = track(n + i * 8); t.artists.truncate(1); t.artists[0] = Named { name: ARTISTS[n % 8].into(), uri: format!("spotify:artist:demo{n}") }; t.title = SONGS[(n + i * 5) % 24].into(); t.plays = 9_120_455 / (i as u64 + 1); Arc::new(t) }).collect() } else { some(n * 3, 40) };
     Page::List(List {
         uri: uri.into(),
         kind: if uri == LIKED { Kind::Liked } else if album { Kind::Album } else { Kind::Playlist },
@@ -179,7 +181,7 @@ pub fn run(rx: std::sync::mpsc::Receiver<Cmd>, ev: Sender<Ev>, wake: impl Fn()) 
                 Ev::Browse(tiles.iter().enumerate().map(|(i, (t, c))| Tile { title: t.to_string(), color: *c, cover: format!("demo:{}", i + 70) }).collect())
             }
             Ok(Cmd::Credits(u)) => Ev::Credits(u, [("Nova Lane", "Main artist"), ("Paper Harbor", "Featured artist"), ("R. Made-Up", "Composer"), ("Nowhere Records", "Label")].map(|(a, b)| (a.into(), b.into())).to_vec()),
-            Ok(Cmd::Jam(true)) => Ev::Jam(Some(crate::backend::Jam { id: "1".into(), link: "https://example.com/jam/demo".into(), people: vec!["Robin".into(), "Sam".into()] })),
+            Ok(Cmd::Jam(true)) => Ev::Jam(Some(crate::backend::Jam { id: "1".into(), link: "https://example.com/jam/demo".into(), people: vec!["Robin".into(), "Sam".into()], mine: true })),
             Ok(Cmd::Scan(_)) => Ev::Page(Page::List(List { uri: crate::sound::LOCAL.into(), label: "On this PC".into(), title: "Local files".into(), total: 9, tracks: (0..9).map(|i| Arc::new(track(i))).collect(), ..Default::default() })),
             Ok(_) => continue,
         };

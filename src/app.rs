@@ -1,9 +1,10 @@
 //! The app's state: what's open, what's playing, and what happens when something is clicked.
 use crate::backend::{Cmd, Ev, Jam};
-use crate::sound::{LOCAL, is_local};
+use crate::sound::{Files, LOCAL, by_title, found, is_gone, is_local};
 use crate::model::*;
 use crate::ui::{Field, Ui, id, pic_key};
-use crate::player::Status;
+use crate::player::{Status, Tune};
+use crate::update::{News, Step};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -52,7 +53,13 @@ pub enum Act {
     Close,
     Jam(bool),
     EndJam,
-    Leveling(u8),
+    JoinJam(String),
+    /// Volume levelling or crossfade was changed; it's in the settings already.
+    Tune,
+    Update,
+    Restart,
+    /// Close the banner about this version.
+    Later,
     /// The equalizer was changed; it's in the settings already.
     Eq,
     AddFolder,
@@ -102,6 +109,8 @@ pub struct Player {
     pub playing: bool,
     anchor: u32,
     at: Instant,
+    /// What the player said the time is, minus what is shown. Worked off slowly, so nothing on screen steps back.
+    slew: f32,
     pub list: Vec<Arc<Track>>,
     order: Vec<usize>,
     pub idx: usize,
@@ -116,13 +125,26 @@ pub struct Player {
 
 impl Player {
     pub fn pos(&self) -> u32 {
-        let run = if self.playing { self.at.elapsed().as_millis() as u32 } else { 0 };
-        (self.anchor + run).min(self.cur.as_ref().map_or(0, |t| t.ms))
+        let run = if self.playing { self.at.elapsed().as_millis() as f32 } else { 0.0 };
+        let fix = self.slew.clamp(-run * 0.1, run * 0.1);
+        (self.anchor + (run + fix) as u32).min(self.cur.as_ref().map_or(0, |t| t.ms))
     }
 
     fn set_pos(&mut self, ms: u32) {
         self.anchor = ms;
         self.at = Instant::now();
+        self.slew = 0.0;
+    }
+    /// The player reports the time. A small difference is caught up with gently, a big one was a jump.
+    fn hear(&mut self, ms: u32) {
+        let now = self.pos();
+        let off = ms as f32 - now as f32;
+        if self.playing && off.abs() < 400.0 {
+            self.set_pos(now);
+            self.slew = off;
+        } else {
+            self.set_pos(ms);
+        }
     }
 
     /// Orders the list for playing: as it is, or mixed with the current song first.
@@ -183,6 +205,7 @@ pub struct App {
     pub settings_h: f32,
     /// How far the lyrics were scrolled away from the song, and when.
     pub look: (f32, Option<Instant>),
+    pub turn: Turn,
     /// It opened in this very frame, so the click that opened it doesn't close it.
     pub sheet_new: bool,
     /// The two boxes such a window can have.
@@ -190,6 +213,13 @@ pub struct App {
     pub box_b: Field,
     pub credits: HashMap<String, Vec<(String, String)>>,
     pub jam: Option<Jam>,
+    jam_seen: Instant,
+    pub news: Option<(News, Step)>,
+    /// The library entry being dragged.
+    pub lib_drag: Option<String>,
+    /// Every song in the account's own playlists, put together when it's asked for.
+    own: Option<HashSet<String>>,
+    files: Files,
     pub home: Vec<Shelf>,
     pub tiles: Vec<Tile>,
     home_asked: Option<Instant>,
@@ -229,6 +259,18 @@ pub struct App {
     pub art: Option<(String, Vec<u8>)>,
 }
 
+/// One song giving way to the next on the lyrics page.
+#[derive(Default)]
+pub struct Turn {
+    pub old: Option<Arc<Track>>,
+    /// Where the old song was when it left.
+    pub old_ms: u32,
+    pub now: Option<Arc<Track>>,
+    pub since: Option<Instant>,
+    /// When the page was last drawn, and at which moment of the song.
+    pub seen: Option<(Instant, u32)>,
+}
+
 pub const LIKED: &str = "spotify:collection:tracks";
 
 impl App {
@@ -253,11 +295,17 @@ impl App {
             sort_menu: None,
             settings_h: 0.0,
             look: (0.0, None),
+            turn: Turn::default(),
             sheet_new: false,
             box_a: Field::default(),
             box_b: Field::default(),
             credits: HashMap::new(),
             jam: None,
+            jam_seen: Instant::now(),
+            news: None,
+            lib_drag: None,
+            own: None,
+            files: Files::new(),
             home: if demo { vec![] } else { load("home.json").unwrap_or_default() },
             tiles: if demo { vec![] } else { load("browse.json").unwrap_or_default() },
             home_asked: None,
@@ -267,6 +315,7 @@ impl App {
                 playing: false,
                 anchor: 0,
                 at: Instant::now(),
+                slew: 0.0,
                 list: set.last.clone(),
                 order: vec![],
                 idx: 0,
@@ -353,6 +402,17 @@ impl App {
                 for i in l.items.iter().take(12) {
                     self.fetch(&i.uri);
                 }
+                // and the account's own ones, which say what a song is already in
+                // shortcut: the first 100, ask for the rest in one go once somebody has more
+                for i in l.items.iter().filter(|i| i.mine && i.kind == Kind::Playlist).take(100) {
+                    if !self.pages.contains_key(&i.uri) {
+                        self.fetch(&i.uri);
+                    }
+                }
+                if self.set.local_on && !self.pages.contains_key(LOCAL) {
+                    self.fetch(LOCAL);
+                }
+                self.own = None;
                 self.lib = l;
                 self.apply_pins();
             }
@@ -361,14 +421,49 @@ impl App {
             Ev::Credits(uri, c) => drop(self.credits.insert(uri, c)),
             Ev::Open(uri) => self.acts.push(Act::Go(Route::Page(uri))),
             Ev::Jam(j) => self.jam = j,
+            Ev::Update(n, step) => {
+                if step == Step::Out && self.news.as_ref().is_some_and(|x| x.0 == n) {
+                    return; // already on it
+                }
+                if step == Step::Out && self.set.auto_update {
+                    self.send(Cmd::Update(n.clone()));
+                }
+                self.news = Some((n, step));
+            }
+            Ev::Added(uri) => {
+                // only in company: alone, whatever turns up there is a leftover of Rustify's own
+                let known = self.is_cur(&uri) || self.p.queue.iter().any(|t| t.uri == uri) || self.p.peek(self.set.repeat).is_some_and(|t| t.uri == uri);
+                if !known && self.jam.as_ref().is_some_and(|j| j.people.len() > 1) {
+                    self.send(Cmd::Added(uri));
+                }
+            }
+            Ev::Queued(t) => {
+                self.say(&format!("{} joined the queue", t.title));
+                self.p.queue.push_back(t);
+            }
             Ev::Imported(p) => {
                 if let Some(v) = p.volume {
                     self.acts.push(Act::Volume(v));
                 }
+                let was = (self.set.leveling, self.set.crossfade);
                 if let Some(on) = p.leveled
                     && on != (self.set.leveling > 0)
                 {
-                    self.acts.push(Act::Leveling(if on { 2 } else { 0 }));
+                    self.set.leveling = if on { 2 } else { 0 };
+                }
+                self.set.crossfade = p.crossfade.unwrap_or(self.set.crossfade);
+                if was != (self.set.leveling, self.set.crossfade) {
+                    self.acts.push(Act::Tune);
+                }
+                let folders = p.folders.len();
+                if folders > 0 {
+                    for f in p.folders {
+                        if !self.set.folders.iter().any(|x| x.trim_end_matches('\\').eq_ignore_ascii_case(f.trim_end_matches('\\'))) {
+                            self.set.folders.push(f);
+                        }
+                    }
+                    self.set.local_on = true;
+                    self.acts.push(Act::Rescan);
                 }
                 if let Some(on) = p.startup
                     && on != self.set.startup
@@ -376,7 +471,12 @@ impl App {
                     self.acts.push(Act::Startup(on));
                 }
                 let n = self.lib.items.iter().filter(|i| i.pinned).count();
-                self.say(&format!("Imported your library, {n} pins and your sound settings"));
+                let files = match folders {
+                    0 => String::new(),
+                    1 => ", a folder of local files".into(),
+                    n => format!(", {n} folders of local files"),
+                };
+                self.say(&format!("Imported your library, {n} pins{files} and your sound settings"));
             }
             Ev::Folder(f) => {
                 if !self.set.folders.contains(&f) {
@@ -384,7 +484,7 @@ impl App {
                     self.acts.push(Act::Rescan);
                 }
             }
-            Ev::Page(p) => {
+            Ev::Page(mut p) => {
                 let uri = match &p {
                     Page::List(l) => l.uri.clone(),
                     Page::Artist(a) => a.uri.clone(),
@@ -394,6 +494,19 @@ impl App {
                     && let Some(i) = self.lib.items.iter_mut().find(|i| i.uri == uri && i.cover.is_empty())
                 {
                     i.cover = l.cover.clone();
+                }
+                self.own = None;
+                if let Page::List(l) = &mut p {
+                    if uri == LOCAL {
+                        self.files = by_title(&l.tracks);
+                        // playlists that were opened before their files were found
+                        for p in self.pages.values_mut() {
+                            if let Page::List(l) = p {
+                                place(&self.files, l);
+                            }
+                        }
+                    }
+                    place(&self.files, l);
                 }
                 self.pages.insert(uri.clone(), p);
                 if play {
@@ -405,7 +518,7 @@ impl App {
             }
             Ev::Playing(uri, ms) => {
                 if self.is_cur(&uri) {
-                    self.p.set_pos(ms);
+                    self.p.hear(ms);
                     self.p.playing = true;
                     self.p.misses = 0;
                 }
@@ -429,7 +542,16 @@ impl App {
                 self.next(true);
                 self.running = false;
             }
-            Ev::Outside(uri) => self.send(Cmd::Outside(uri)),
+            Ev::Outside(uri) => {
+                // a friend's song from the shared queue: the list goes on after it
+                if let Some(t) = self.p.queue.iter().position(|t| t.uri == uri).and_then(|i| self.p.queue.remove(i)) {
+                    self.running = true;
+                    self.start(t, 0);
+                    self.running = false;
+                } else {
+                    self.send(Cmd::Outside(uri));
+                }
+            }
             Ev::Here(t) => {
                 self.running = true;
                 self.play_from(vec![t], 0, Named::default());
@@ -552,11 +674,11 @@ impl App {
         // the list is almost over: similar songs follow, as in Spotify
         if self.set.autoplay && self.set.repeat == 0 && !is_local(&self.p.ctx.uri) && self.p.ctx.uri != LOCAL && self.p.idx + 2 >= self.p.order.len() && self.p.more_after != self.p.list.len() {
             self.p.more_after = self.p.list.len();
-            let recent = self.p.list.iter().rev().take(50).map(|t| t.uri.clone()).collect();
+            let recent = self.p.list.iter().rev().filter(|t| !is_local(&t.uri)).take(50).map(|t| t.uri.clone()).collect();
             self.send(Cmd::More(self.p.ctx.uri.clone(), recent));
         }
         if let Some(n) = next {
-            for px in [64, 640] {
+            for px in [64, 160, 640] {
                 if self.pics_asked.insert(pic_key(&n.cover, px)) {
                     self.send(Cmd::Pic(n.cover.clone(), px)); // the next cover is ready before the song changes
                 }
@@ -589,8 +711,13 @@ impl App {
         self.start(t, 0);
     }
 
-    fn play_from(&mut self, tracks: Vec<Arc<Track>>, at: usize, ctx: Named) {
+    fn play_from(&mut self, mut tracks: Vec<Arc<Track>>, at: usize, ctx: Named) {
         let Some(t) = tracks.get(at).cloned() else { return };
+        if is_gone(&t.uri) {
+            return self.say("That file isn't in your folders for local files");
+        }
+        let at = tracks[..at].iter().filter(|t| !is_gone(&t.uri)).count();
+        tracks.retain(|t| !is_gone(&t.uri));
         self.p.list = tracks;
         self.p.more_after = 0;
         self.p.arrange(at, self.set.shuffle, seed());
@@ -605,9 +732,22 @@ impl App {
 
     pub fn tracks_of(&self, uri: &str) -> Option<(Vec<Arc<Track>>, Named)> {
         match self.pages.get(uri)? {
-            Page::List(l) => Some((l.tracks.clone(), Named { name: l.title.clone(), uri: uri.into() })),
+            Page::List(l) => Some((l.tracks.iter().filter(|t| !is_gone(&t.uri)).cloned().collect(), Named { name: l.title.clone(), uri: uri.into() })),
             Page::Artist(a) => Some((a.top.clone(), Named { name: a.name.clone(), uri: uri.into() })),
         }
+    }
+
+    /// In Liked Songs or in one of the account's own playlists.
+    pub fn saved(&mut self, uri: &str) -> bool {
+        if self.liked.contains(uri) {
+            return true;
+        }
+        let (lib, pages) = (&self.lib, &self.pages);
+        let own = self.own.get_or_insert_with(|| {
+            let lists = lib.items.iter().filter(|i| i.mine && i.kind == Kind::Playlist).filter_map(|i| pages.get(&i.uri));
+            lists.flat_map(|p| if let Page::List(l) = p { &l.tracks[..] } else { &[] }).map(|t| t.uri.clone()).collect()
+        });
+        own.contains(uri)
     }
 
     // ---------- what clicks do ----------
@@ -626,6 +766,17 @@ impl App {
                 }
             } else {
                 ui.more = true;
+            }
+        }
+        // people come and go: look more often while the window about it is open
+        if self.jam.is_some() {
+            let open = matches!(self.sheet, Some(Sheet::Jam));
+            if self.jam_seen.elapsed().as_secs() >= if open { 4 } else { 60 } {
+                self.jam_seen = Instant::now();
+                self.send(Cmd::Jam(false));
+            }
+            if open {
+                ui.wake_in(4.0);
             }
         }
         if self.dirty_set {
@@ -806,10 +957,12 @@ impl App {
                 {
                     self.lib.items.insert(0, i);
                 }
+                self.own = None;
                 self.say(if on { "Added to Your Library" } else { "Removed from Your Library" });
                 self.send(Cmd::Keep(uri, on));
             }
             Act::AddTo(uri, t) => {
+                self.own = None;
                 if let Some(Page::List(l)) = self.pages.get_mut(&uri) {
                     l.tracks.extend(t.iter().map(|t| Arc::new(Track { added: unix_now(), ..(**t).clone() })));
                     l.total = l.tracks.len();
@@ -819,6 +972,7 @@ impl App {
                 self.send(Cmd::AddTo(uri, t.iter().map(|t| t.uri.clone()).collect()));
             }
             Act::TakeFrom(uri, t) => {
+                self.own = None;
                 if let Some(Page::List(l)) = self.pages.get_mut(&uri)
                     && let Some(i) = l.tracks.iter().position(|x| x.uri == t.uri)
                 {
@@ -863,9 +1017,7 @@ impl App {
             }
             Act::Close => self.sheet = None,
             Act::Jam(start) => {
-                if start {
-                    self.send(Cmd::Jam(true));
-                }
+                self.send(Cmd::Jam(start));
                 self.act(Act::Open(Sheet::Jam), ui);
             }
             Act::EndJam => {
@@ -873,10 +1025,24 @@ impl App {
                     self.send(Cmd::EndJam(j.id));
                 }
             }
-            Act::Leveling(n) => {
-                self.set.leveling = n;
+            Act::JoinJam(link) => {
+                self.say("Joining");
+                self.send(Cmd::JoinJam(link));
+            }
+            Act::Tune => {
                 self.dirty_set = true;
-                self.send(Cmd::Leveling(n));
+                self.send(Cmd::Tune(Tune { leveling: self.set.leveling, fade: self.set.crossfade }));
+            }
+            Act::Update => {
+                if let Some((n, _)) = &self.news {
+                    self.send(Cmd::Update(n.clone()));
+                }
+            }
+            Act::Later => {
+                if let Some((n, _)) = &self.news {
+                    self.set.skip = n.version.clone();
+                    self.dirty_set = true;
+                }
             }
             Act::Eq => {
                 self.dirty_set = !ui.i.down;
@@ -938,6 +1104,7 @@ impl App {
                 self.lib = Library::default();
                 self.liked.clear();
                 self.pages.clear();
+                self.own = None;
             }
             Act::Menu(x, y, items) => self.menu = Some(Menu { x, y, items, fresh: true }),
             Act::Forget(uri) => {
@@ -961,7 +1128,7 @@ impl App {
                 self.dirty_set = true;
                 self.win.push(a);
             }
-            a @ (Act::Full | Act::Quit | Act::Minimize | Act::Maximize | Act::Copy(_) | Act::Web(_)) => self.win.push(a),
+            a @ (Act::Full | Act::Quit | Act::Restart | Act::Minimize | Act::Maximize | Act::Copy(_) | Act::Web(_)) => self.win.push(a),
         }
     }
 
@@ -1000,6 +1167,15 @@ impl App {
     }
 }
 
+/// Puts the files from this PC where a playlist mentions them.
+fn place(files: &Files, l: &mut List) {
+    for t in l.tracks.iter_mut().filter(|t| is_gone(&t.uri)) {
+        if let Some(f) = found(files, t) {
+            *t = f;
+        }
+    }
+}
+
 pub fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
@@ -1014,7 +1190,7 @@ mod tests {
 
     fn player(n: usize) -> Player {
         let list = (0..n).map(|i| Arc::new(Track { uri: i.to_string(), ms: 1000, ..Default::default() })).collect();
-        Player { cur: None, playing: false, anchor: 0, at: Instant::now(), list, order: vec![], idx: 0, queue: VecDeque::new(), ctx: Named::default(), loaded: false, misses: 0, more_after: 0 }
+        Player { cur: None, playing: false, anchor: 0, at: Instant::now(), slew: 0.0, list, order: vec![], idx: 0, queue: VecDeque::new(), ctx: Named::default(), loaded: false, misses: 0, more_after: 0 }
     }
 
     #[test]
@@ -1039,5 +1215,23 @@ mod tests {
         p.queue.push_back(Arc::new(Track { uri: "q".into(), ..Default::default() }));
         assert_eq!(p.peek(0).unwrap().uri, "q");
         player(0).arrange(0, true, 1); // an empty list is fine
+    }
+
+    #[test]
+    fn small_corrections_never_step_back() {
+        let t = Arc::new(Track { ms: 100_000, ..Default::default() });
+        let mut p = player(0);
+        (p.cur, p.playing) = (Some(t), true);
+        p.set_pos(10_000);
+        let before = p.pos();
+        p.hear(before - 200);
+        let mut last = before;
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert!(p.pos() >= last);
+            last = p.pos();
+        }
+        p.hear(50_000); // a jump is a jump
+        assert!(p.pos() >= 50_000);
     }
 }

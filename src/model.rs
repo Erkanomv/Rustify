@@ -20,6 +20,9 @@ pub struct Track {
     pub cover: String,
     #[serde(default)]
     pub added: i64,
+    /// How often it was played in total; 0 when nobody knows.
+    #[serde(default)]
+    pub plays: u64,
 }
 
 impl Track {
@@ -84,6 +87,9 @@ pub struct Artist {
     /// "Artist", or "Profile" for people.
     #[serde(default)]
     pub label: String,
+    /// A wide picture for the top of the page.
+    #[serde(default)]
+    pub header: String,
 }
 
 /// What the Browse page offers.
@@ -171,14 +177,18 @@ pub struct Settings {
     pub last_at: usize,
     pub last_ms: u32,
     pub last_ctx: Named,
-    /// 0 recents, 1 recently added, 2 by name, 3 by creator.
+    /// 0 recents, 1 recently added, 2 by name, 3 by creator, 4 as arranged by hand.
     pub lib_sort: u8,
+    /// The library as arranged by hand.
+    pub order: Vec<String>,
     /// Pinned or unpinned here; Spotify's own pins count for everything else.
     pub pins: std::collections::HashMap<String, bool>,
     /// 0 list, 1 compact, 2 grid.
     pub lib_view: u8,
     /// 0 off, 1 quiet, 2 normal, 3 loud.
     pub leveling: u8,
+    /// Seconds in which songs blend, 0 for none.
+    pub crossfade: u8,
     pub autoplay: bool,
     pub eq_on: bool,
     /// Decibels for each band of the equalizer.
@@ -190,6 +200,10 @@ pub struct Settings {
     pub lyrics_blur: bool,
     /// Megabytes of covers kept on the disk.
     pub cache_mb: u32,
+    /// New versions install themselves.
+    pub auto_update: bool,
+    /// The version whose banner was closed.
+    pub skip: String,
 }
 
 impl Default for Settings {
@@ -212,9 +226,11 @@ impl Default for Settings {
             last_ms: 0,
             last_ctx: Named::default(),
             lib_sort: 0,
+            order: vec![],
             pins: Default::default(),
             lib_view: 0,
             leveling: 2,
+            crossfade: 0,
             autoplay: true,
             eq_on: false,
             eq: [0.0; 6],
@@ -224,6 +240,8 @@ impl Default for Settings {
             lyrics_size: 36.0,
             lyrics_blur: true,
             cache_mb: 400,
+            auto_update: false,
+            skip: String::new(),
         }
     }
 }
@@ -257,6 +275,15 @@ pub fn save<T: Serialize>(name: &str, v: &T) {
 
 pub fn page_file(uri: &str) -> String {
     format!("pages/{}.json", uri.replace(|c: char| !c.is_ascii_alphanumeric(), "_"))
+}
+
+/// The list with one entry moved to stand before `next`, or behind `prev` when there's nothing after it.
+pub fn moved(mut order: Vec<String>, uri: &str, next: Option<&str>, prev: Option<&str>) -> Vec<String> {
+    order.retain(|u| u != uri);
+    let find = |u: Option<&str>| u.and_then(|u| order.iter().position(|x| x == u));
+    let at = find(next).or(find(prev).map(|i| i + 1)).unwrap_or(order.len());
+    order.insert(at, uri.into());
+    order
 }
 
 // ---------- wording ----------
@@ -317,6 +344,15 @@ pub fn sized(id: &str, px: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entries_move() {
+        let go = |u: &str, n: Option<&str>, p: Option<&str>| moved(["a", "b", "c", "d"].map(String::from).to_vec(), u, n, p).concat();
+        assert_eq!(go("a", Some("c"), Some("b")), "bacd");
+        assert_eq!(go("d", Some("a"), None), "dabc");
+        assert_eq!(go("a", None, Some("d")), "bcda");
+        assert_eq!(go("new", Some("b"), Some("a")), "anewbcd");
+    }
 
     #[test]
     fn wording() {

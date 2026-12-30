@@ -20,6 +20,10 @@ pub enum Press {
 
 static PRESSED: Mutex<Vec<Press>> = Mutex::new(vec![]);
 
+pub fn press(p: Press) {
+    PRESSED.lock().unwrap().push(p);
+}
+
 pub fn take() -> Vec<Press> {
     std::mem::take(&mut PRESSED.lock().unwrap())
 }
@@ -51,12 +55,12 @@ impl Controls {
                 SystemMediaTransportControlsButton::Previous => Press::Prev,
                 _ => return Ok(()),
             };
-            PRESSED.lock().unwrap().push(p);
+            press(p);
             w();
             Ok(())
         }))?;
         c.PlaybackPositionChangeRequested(&TypedEventHandler::new(move |_, e: windows::core::Ref<PlaybackPositionChangeRequestedEventArgs>| {
-            PRESSED.lock().unwrap().push(Press::Seek((e.ok()?.RequestedPlaybackPosition()?.Duration / 10_000).max(0) as u32));
+            press(Press::Seek((e.ok()?.RequestedPlaybackPosition()?.Duration / 10_000).max(0) as u32));
             wake();
             Ok(())
         }))?;

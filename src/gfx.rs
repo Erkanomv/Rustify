@@ -140,6 +140,9 @@ pub struct Gfx {
     /// The blurred covers behind the lyrics: only this song's and the last one's.
     soft: Vec<(String, ID2D1Bitmap1)>,
     soft_wanted: Option<String>,
+    /// Text that moves: no snapping to pixels, neither whole lines nor single strokes.
+    smooth: IDWriteRenderingParams3,
+    gliding: Cell<bool>,
     frame: u64,
     pub scale: f32,
     pub size: (u32, u32),
@@ -178,6 +181,8 @@ impl Gfx {
             b.AddMappings(&dw.GetSystemFontFallback()?)?;
             let others = b.CreateFontFallback()?;
 
+            let usual = dw.CreateRenderingParams()?;
+            let smooth = dw.CreateCustomRenderingParams(usual.GetGamma(), usual.GetEnhancedContrast(), usual.GetEnhancedContrast(), 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE1_OUTLINE, DWRITE_GRID_FIT_MODE_DISABLED)?;
             let brush = ctx.CreateSolidColorBrush(&WHITE.d2d(), None)?;
             let stroke_style = factory.CreateStrokeStyle(
                 &D2D1_STROKE_STYLE_PROPERTIES1 { lineJoin: D2D1_LINE_JOIN_MITER, miterLimit: 10.0, ..Default::default() },
@@ -203,6 +208,8 @@ impl Gfx {
                 soft: vec![],
                 soft_wanted: None,
                 others,
+                smooth,
+                gliding: Cell::new(false),
                 frame: 0,
                 scale: 1.0,
                 size: (0, 0),
@@ -454,6 +461,24 @@ impl Gfx {
         unsafe { self.ctx.PopAxisAlignedClip() }
     }
 
+    /// Everything until `unfade` appears as one see-through picture. Costs a pass, so only for transitions.
+    pub fn fade(&self, r: Rect, alpha: f32) {
+        let p = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: r.d2d(),
+            geometricMask: ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+            maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 },
+            opacity: alpha.clamp(0.0, 1.0),
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe { self.ctx.PushLayer(&p, None) }
+    }
+
+    pub fn unfade(&self) {
+        unsafe { self.ctx.PopLayer() }
+    }
+
     /// Paints over a panel's four corners from outside, so whatever scrolled under them looks rounded.
     pub fn corners(&self, r: Rect, radius: f32, c: Color) {
         unsafe {
@@ -618,9 +643,24 @@ impl Gfx {
         }
     }
 
+    fn snapless(&self) -> D2D1_DRAW_TEXT_OPTIONS {
+        if self.gliding.get() { D2D1_DRAW_TEXT_OPTIONS_NO_SNAP } else { D2D1_DRAW_TEXT_OPTIONS_NONE }
+    }
+
+    /// For text in motion. Otherwise every letter jumps to its nearest pixel on its own, which looks like shivering.
+    pub fn glide(&self, on: bool) {
+        self.gliding.set(on);
+        unsafe {
+            match on {
+                true => self.ctx.SetTextRenderingParams(&self.smooth),
+                false => self.ctx.SetTextRenderingParams(None),
+            }
+        }
+    }
+
     pub fn draw_block(&self, t: &TextBlock, x: f32, y: f32, c: Color) {
         unsafe {
-            self.ctx.cast::<ID2D1RenderTarget>().unwrap().DrawTextLayout(Vector2 { X: x, Y: y }, &t.layout, self.paint(c), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT)
+            self.ctx.cast::<ID2D1RenderTarget>().unwrap().DrawTextLayout(Vector2 { X: x, Y: y }, &t.layout, self.paint(c), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | self.snapless())
         }
     }
 
@@ -632,20 +672,36 @@ impl Gfx {
             (px, m.top, m.height)
         };
         let ((x0, top, h), (x1, ..)) = (place(from, false), place(to, true));
-        let (edge, soft) = (x + x0 + (x1 - x0).max(0.0) * f, 14.0);
+        // how long this row of a wrapped line is
+        let (mut rows, mut n) = ([DWRITE_LINE_METRICS::default(); 16], 0);
+        let _ = unsafe { t.layout.GetLineMetrics(Some(&mut rows), &mut n) };
+        let mut end = 0;
+        for r in &rows[..(n as usize).min(16)] {
+            end += r.length;
+            if from < end {
+                break;
+            }
+        }
+        let long = place(end.max(from + 1), true).0.max(1.0);
+        // the soft edge starts before the row and ends behind it, and moves only forwards in between
+        const SOFT: f32 = 14.0;
+        let at = x0 + (x1 - x0).max(0.0) * f;
+        let edge = x + at + SOFT * (at / long).min(1.0);
         self.draw_block(t, x, y, rest);
         if top > 0.0 {
             self.clip(rect(x - 8.0, y - 8.0, t.w + 32.0, top + 8.0));
             self.draw_block(t, x, y, done);
             self.unclip();
         }
-        self.clip(rect(x - 8.0, y + top, edge + soft - x + 8.0, h + 8.0));
+        // exactly this row, or the tops of the next one light up as well
+        let below = if top + h + 1.0 < t.h { 0.0 } else { 8.0 };
+        self.clip(rect(x - 8.0, y + top, edge - x + 8.0, h + below));
         let stops = [(0.0, done), (1.0, done.a(0.0))].map(|(p, c)| D2D1_GRADIENT_STOP { position: p, color: c.d2d() });
         unsafe {
             if let Ok(col) = self.ctx.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED)
-                && let Ok(b) = self.ctx.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: edge - soft * (1.0 - f), Y: 0.0 }, endPoint: Vector2 { X: edge + soft * f, Y: 0.0 } }, None, &col)
+                && let Ok(b) = self.ctx.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: edge - SOFT, Y: 0.0 }, endPoint: Vector2 { X: edge, Y: 0.0 } }, None, &col)
             {
-                self.ctx.cast::<ID2D1RenderTarget>().unwrap().DrawTextLayout(Vector2 { X: x, Y: y }, &t.layout, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                self.ctx.cast::<ID2D1RenderTarget>().unwrap().DrawTextLayout(Vector2 { X: x, Y: y }, &t.layout, &b, self.snapless());
             }
         }
         self.unclip();
@@ -873,4 +929,63 @@ pub fn tint(p: &Pixels) -> u32 {
     let k = 0.60 / r.max(g).max(b).max(0.05);
     let ch = |v: f32| ((v * k).clamp(0.0, 1.0) * 255.0) as u32;
     if std::ptr::eq(best, &bins[24]) { 0x535353 } else { ch(r) << 16 | ch(g) << 8 | ch(b) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How high each letter sits: letters are told apart by the dark columns between them.
+    fn heights(g: &Gfx) -> Vec<f32> {
+        unsafe {
+            let (w, h) = g.size;
+            let cpu = g.blank(w, h, D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW).unwrap();
+            cpu.CopyFromBitmap(None, g.offscreen.as_ref().unwrap(), None).unwrap();
+            let map = cpu.Map(D2D1_MAP_OPTIONS_READ).unwrap();
+            let b = std::slice::from_raw_parts(map.bits, (map.pitch * h) as usize);
+            let (mut out, mut sum, mut at) = (vec![], 0.0f32, 0.0f32);
+            for x in 0..w as usize {
+                let col: Vec<f32> = (0..h as usize).map(|y| b[y * map.pitch as usize + x * 4] as f32).collect();
+                let light: f32 = col.iter().sum();
+                if light < 30.0 {
+                    if sum > 0.0 {
+                        out.push(at / sum);
+                    }
+                    (sum, at) = (0.0, 0.0);
+                    continue;
+                }
+                sum += light;
+                at += col.iter().enumerate().map(|(y, v)| y as f32 * v).sum::<f32>();
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn moving_letters_move_together() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let mut g = Gfx::new().unwrap();
+        g.attach_offscreen(560, 80).unwrap();
+        let mut at = |y: f32, on: bool| {
+            g.begin();
+            g.glide(on);
+            let t = g.block("H a m b u r g e f o n s t", 36.0, W::Bold, 550.0, 0);
+            g.draw_block(&t, 4.0, y, WHITE);
+            g.end().unwrap();
+            heights(&g)
+        };
+        for on in [false, true] {
+            let still = at(10.0, on);
+            let mut worst = 0.0f32;
+            for step in [0.25, 0.5, 0.75] {
+                let moved = at(10.0 + step, on);
+                assert_eq!(moved.len(), still.len());
+                worst = still.iter().zip(&moved).map(|(a, b)| (b - a - step).abs()).fold(worst, f32::max);
+            }
+            println!("gliding {on}: letters are off by up to {worst:.2} px");
+            assert!(!on || worst < 0.2);
+        }
+    }
 }

@@ -1,8 +1,9 @@
 //! Everything that waits: Spotify's servers, the audio, the disk. The window only sends wishes here and hears back.
 use crate::gfx::{Pixels, decode, tint};
 use crate::model::*;
-use crate::player::{Do, Player, Status};
+use crate::player::{Do, Player, Status, Tune};
 use crate::sound::{self, LOCAL, S, is_local};
+use crate::update::{News, Step};
 use librespot_core::authentication::Credentials;
 use librespot_core::{Session, SessionConfig, SpotifyId};
 use librespot_protocol::autoplay_context_request::AutoplayContextRequest;
@@ -28,6 +29,8 @@ pub struct Jam {
     pub id: String,
     pub link: String,
     pub people: Vec<String>,
+    /// Started by this account, so it ends for everyone; otherwise it's someone else's.
+    pub mine: bool,
 }
 
 /// What the Spotify app's own settings on this PC say.
@@ -36,6 +39,9 @@ pub struct Prefs {
     pub volume: Option<f32>,
     pub leveled: Option<bool>,
     pub startup: Option<bool>,
+    pub crossfade: Option<u8>,
+    /// Where its local files are.
+    pub folders: Vec<String>,
 }
 
 pub enum Cmd {
@@ -70,8 +76,13 @@ pub enum Cmd {
     /// Look for a Jam, start one, or end the one with this id.
     Jam(bool),
     EndJam(String),
+    JoinJam(String),
+    /// A friend added this to the shared queue.
+    Added(String),
+    /// Download and install this version.
+    Update(News),
     Eq(bool, [f32; 6]),
-    Leveling(u8),
+    Tune(Tune),
     PickFolder,
     Scan(Vec<String>),
     Startup(bool),
@@ -111,6 +122,11 @@ pub enum Ev {
     /// A song picked in Spotify itself plays here now: first its id, then the song.
     Outside(String),
     Here(Arc<Track>),
+    /// Somebody else put a song into the shared queue: first its id, then the song.
+    Added(String),
+    Queued(Arc<Track>),
+    /// About a newer version of Rustify.
+    Update(News, Step),
     Player(Status),
     /// The song is running: hand over the next one, so it can follow without a gap.
     Soon,
@@ -132,6 +148,8 @@ struct Back {
     pages: Semaphore,
     pics: Semaphore,
     login_no: Mutex<u32>,
+    /// The Jam's token and the link made for it.
+    jam_link: Mutex<Option<(String, String)>>,
 }
 
 pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + Sync + 'static) {
@@ -165,7 +183,7 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
         },
         http.clone(),
         set.volume,
-        set.leveling,
+        Tune { leveling: set.leveling, fade: set.crossfade },
     );
     let b = Arc::new(Back {
         tx,
@@ -178,9 +196,24 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
         pages: Semaphore::new(6),
         pics: Semaphore::new(12),
         login_no: Mutex::new(0),
+        jam_link: Mutex::new(None),
     });
     rt.spawn(b.clone().stay_connected());
     rt.spawn_blocking(trim_pictures);
+    rt.spawn({
+        let b = b.clone();
+        async move {
+            block_in_place(crate::update::tidy);
+            loop {
+                match crate::update::look(&b.http).await {
+                    Ok(Some(n)) => b.say(Ev::Update(n, Step::Out)),
+                    Ok(None) => {}
+                    Err(e) => note(&format!("looking for updates: {e}")),
+                }
+                tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            }
+        }
+    });
     let mut local = false; // a file from this PC plays, not Soloist
     while let Ok(cmd) = rx.recv() {
         let b = b.clone();
@@ -211,7 +244,7 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
                 b.player.send(Do::Volume(v));
             }
             Cmd::Eq(on, db) => drop(sound.send(S::Eq(on, db))),
-            Cmd::Leveling(n) => b.player.send(Do::Leveling(n)),
+            Cmd::Tune(n) => b.player.send(Do::Tune(n)),
             Cmd::PickFolder => drop(std::thread::spawn(move || {
                 if let Some(f) = pick_folder() {
                     b.say(Ev::Folder(f));
@@ -316,6 +349,28 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
                     Ok(()) => b.say(Ev::Jam(None)),
                     Err(e) => b.trouble("Ending the Jam", e),
                 }
+            })),
+            Cmd::JoinJam(link) => drop(rt.spawn(async move {
+                match b.join_jam(&link).await {
+                    Ok(j) => b.say(Ev::Jam(Some(j))),
+                    Err(e) => {
+                        note(&format!("joining a jam: {e}"));
+                        b.say(Ev::Say("Joining didn't work. Ask for a fresh link, Jams end when the host leaves.".into()));
+                    }
+                }
+            })),
+            Cmd::Added(uri) => drop(rt.spawn(async move {
+                if let Some(t) = b.tracks(&[uri]).await.ok().and_then(|mut t| t.pop()) {
+                    b.say(Ev::Queued(t));
+                }
+            })),
+            Cmd::Update(n) => drop(rt.spawn(async move {
+                b.say(Ev::Update(n.clone(), Step::Getting));
+                let r = crate::update::install(&b.http, &n).await;
+                if let Err(e) = &r {
+                    note(&format!("updating: {e}"));
+                }
+                b.say(Ev::Update(n, if r.is_ok() { Step::Ready } else { Step::Failed }));
             })),
             Cmd::Pic(pic, px) => drop(rt.spawn(async move {
                 let p = b.picture(&pic, px).await.ok();
@@ -530,7 +585,7 @@ impl Back {
             }
             self.say(Ev::Page(p));
         }
-        let Ok(_turn) = self.pages.acquire().await else { return };
+        let Ok(turn) = self.pages.acquire().await else { return };
         let page = match uri.split(':').nth(1) {
             Some("album") => self.album(&uri).await,
             Some("artist") => self.artist(&uri).await,
@@ -539,9 +594,21 @@ impl Back {
             _ => self.playlist(&uri).await,
         };
         match page {
-            Ok(p) => {
+            Ok(mut p) => {
+                let who = crate::extras::artist_of(&p);
+                let known = who.as_ref().and_then(|w| block_in_place(|| crate::extras::load_for(w)));
+                if let Some(x) = &known {
+                    x.apply(&mut p);
+                }
                 block_in_place(|| save(&page_file(&uri), &p));
-                self.say(Ev::Page(p));
+                self.say(Ev::Page(p.clone()));
+                // the page is up; what others know about the artist joins it a moment later
+                if let Some(w) = who.filter(|_| known.is_none_or(|x| x.old())) {
+                    drop(turn);
+                    crate::extras::fetch(&self.http, &w).await.apply(&mut p);
+                    block_in_place(|| save(&page_file(&uri), &p));
+                    self.say(Ev::Page(p));
+                }
             }
             Err(e) => note(&format!("{uri}: {e}")),
         }
@@ -562,7 +629,9 @@ impl Back {
         }
         let uris: Vec<String> = items.iter().map(|i| i.uri().to_owned()).collect();
         let added: HashMap<&str, i64> = items.iter().map(|i| (i.uri(), i.attributes.timestamp() / 1000)).collect();
-        let tracks: Vec<Arc<Track>> = self.tracks(&uris).await?.into_iter().map(|t| dated(t, &added)).collect();
+        let known: HashMap<String, Arc<Track>> = self.tracks(&uris).await?.into_iter().map(|t| (t.uri.clone(), t)).collect();
+        // files from somebody's PC stand among the songs
+        let tracks: Vec<Arc<Track>> = items.iter().filter_map(|i| if sound::is_gone(i.uri()) { Some(Arc::new(sound::told(i.uri(), i.attributes.timestamp() / 1000))) } else { Some(dated(known.get(i.uri())?.clone(), &added)) }).collect();
         let owner = list.owner_username().to_owned();
         let mine = owner == s.username() || list.attributes.collaborative();
         let name = self.names([owner.clone()].into()).await.remove(&owner).unwrap_or(owner.clone());
@@ -882,6 +951,7 @@ fn track(uri: String, t: &meta::Track) -> Track {
         explicit: t.explicit(),
         cover: album_cover(&t.album),
         added: 0,
+        plays: 0,
     }
 }
 
@@ -1045,7 +1115,29 @@ fn spotify_prefs() -> Prefs {
     let Some(home) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("Spotify")) else { return Prefs::default() };
     let users = std::fs::read_dir(home.join("Users")).into_iter().flatten().flatten().map(|d| d.path().join("prefs"));
     let user = users.filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p))).max().and_then(|p| std::fs::read_to_string(p.1).ok());
-    read_prefs(&(user.unwrap_or_default() + "\n" + &std::fs::read_to_string(home.join("prefs")).unwrap_or_default()))
+    let mut p = read_prefs(&(user.unwrap_or_default() + "\n" + &std::fs::read_to_string(home.join("prefs")).unwrap_or_default()));
+    let banks = std::fs::read_dir(home.join("Users")).into_iter().flatten().flatten().filter_map(|d| std::fs::read(d.path().join("watch-sources.bnk")).ok());
+    p.folders = banks.flat_map(|b| read_folders(&b)).filter(|f| std::path::Path::new(f).is_dir()).collect();
+    p.folders.sort();
+    p.folders.dedup();
+    p
+}
+
+/// The folders in Spotify's list of places with local files: a packed file with each path behind its length.
+fn read_folders(b: &[u8]) -> Vec<String> {
+    let mut raw = vec![];
+    if let Some(at) = b.windows(2).position(|w| w == [0x1f, 0x8b]) {
+        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(flate2::read::GzDecoder::new(&b[at..]), 4 << 20), &mut raw); // whatever could be unpacked counts
+    }
+    let mut out = vec![];
+    for i in 1..raw.len().saturating_sub(2) {
+        if raw[i].is_ascii_alphabetic() && raw[i + 1..].starts_with(b":\\") {
+            let long = (i > 1 && raw[i - 2] >= 0x80).then(|| (raw[i - 2] & 0x7f) as usize | (raw[i - 1] as usize) << 7);
+            let path = |n: usize| raw.get(i..i + n).and_then(|p| std::str::from_utf8(p).ok()).filter(|p| p.len() > 2 && !p.contains(|c: char| c.is_control()));
+            out.extend(long.and_then(path).or_else(|| path(raw[i - 1] as usize)).map(str::to_owned));
+        }
+    }
+    out
 }
 
 fn read_prefs(s: &str) -> Prefs {
@@ -1054,6 +1146,8 @@ fn read_prefs(s: &str) -> Prefs {
         volume: get("app.player.volume").and_then(|v| v.parse::<f32>().ok()).map(|v| (v / 65_535.0).clamp(0.0, 1.0)),
         leveled: get("audio.normalize_v2").and_then(|v| v.parse().ok()),
         startup: get("app.autostart-mode").map(|v| v != "off"),
+        crossfade: get("audio.crossfade_v2").map(|on| if on == "true" { get("audio.crossfade.time_v2").and_then(|v| v.parse::<u32>().ok()).map_or(5, |ms| (ms / 1000).clamp(1, 12) as u8) } else { 0 }),
+        folders: vec![],
     }
 }
 
@@ -1160,6 +1254,21 @@ mod tests {
         let p = read_prefs("audio.normalize_v2=false\r\napp.player.volume=32767\nautologin.username=\"x\"\napp.autostart-mode=\"off\"\n");
         assert_eq!((p.volume.map(|v| (v * 100.0).round()), p.leveled, p.startup), (Some(50.0), Some(false), Some(false)));
         assert_eq!(read_prefs("app.player.volume=loud"), Prefs::default());
+        assert_eq!(read_prefs("audio.crossfade_v2=true\naudio.crossfade.time_v2=3000").crossfade, Some(3));
+        assert_eq!(read_prefs("audio.crossfade_v2=false\naudio.crossfade.time_v2=3000").crossfade, Some(0));
+    }
+
+    #[test]
+    fn spotifys_folders_are_read() {
+        let long = format!("D:\\{}", "m".repeat(200));
+        let mut raw = b"\x0a\x0cC:\\Mein M\xc3\xa4\x12\x01x".to_vec();
+        raw[1] = 11; // the path's length in bytes
+        raw.extend([0x0a, (long.len() & 0x7f) as u8 | 0x80, (long.len() >> 7) as u8]);
+        raw.extend(long.as_bytes());
+        let mut z = flate2::write::GzEncoder::new(b"SPCO\x01\x00".to_vec(), Default::default());
+        std::io::Write::write_all(&mut z, &raw).unwrap();
+        assert_eq!(read_folders(&z.finish().unwrap()), ["C:\\Mein M\u{e4}".to_owned(), long]);
+        assert!(read_folders(b"").is_empty() && read_folders(b"SPCO\x1f\x8bnonsense").is_empty());
     }
 
     #[test]
@@ -1298,5 +1407,52 @@ mod tests {
             });
         }
         clean(&erx);
+    }
+
+    /// Starts a Jam in the real account, looks at its link and ends it at once. Leaves a running Jam alone.
+    #[test]
+    #[ignore]
+    fn jam_for_a_moment() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (etx, erx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || run(rx, etx, || {}));
+        let send = |c: Cmd| tx.send(c).unwrap();
+        let jam = || {
+            let t = std::time::Instant::now();
+            while let Ok(e) = erx.recv_timeout(Duration::from_secs(12).saturating_sub(t.elapsed())) {
+                match e {
+                    Ev::Jam(j) => return j,
+                    Ev::Say(s) => println!("says: {s}"),
+                    _ => {}
+                }
+            }
+            None
+        };
+        while !matches!(erx.recv_timeout(Duration::from_secs(12)).unwrap(), Ev::Ready(_)) {}
+        send(Cmd::Jam(false));
+        let old = jam();
+        let j = match &old {
+            Some(j) => j.clone(),
+            None => {
+                send(Cmd::Jam(true));
+                let Some(j) = jam() else { return println!("start: FAILED") };
+                j
+            }
+        };
+        println!("link on {}, {} characters, {} people, mine {}", j.link.split('/').nth(2).unwrap_or_default(), j.link.len(), j.people.len(), j.mine);
+        let to = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let r = reqwest::Client::builder().user_agent("Rustify").build().unwrap().get(&j.link).send().await.unwrap();
+            let u = r.url().clone();
+            let first = u.path().split('/').nth(1).unwrap_or_default().to_owned();
+            format!("{} {}/{first}/...", r.status(), u.host_str().unwrap_or_default())
+        });
+        println!("the link leads to: {to}");
+        if old.is_some() {
+            return println!("that Jam was there before, left alone");
+        }
+        send(Cmd::EndJam(j.id));
+        println!("ended: {}", jam().is_none());
+        send(Cmd::Jam(false));
+        println!("still there: {}", jam().is_some());
     }
 }

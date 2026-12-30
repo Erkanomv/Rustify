@@ -1,0 +1,33 @@
+# Every push to main is built and tested. When the version in Cargo.toml has no release yet, Rustify.exe is released under it.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = 'v' + (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          gh release view $v *> $null
+          if ($LASTEXITCODE -eq 0) { "$v is out already"; exit 0 }
+          Copy-Item target/release/rustify.exe Rustify.exe
+          gh release create $v Rustify.exe --title "Rustify $v" --generate-notes --target $env:GITHUB_SHA

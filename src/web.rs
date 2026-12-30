@@ -50,6 +50,13 @@ fn rem(at: usize, uri: &str) -> pl::Op {
     pl::Op { kind: Some(EnumOrUnknown::new(pl::op::Kind::REM)), rem: MessageField::some(r), ..Default::default() }
 }
 
+/// The part of a Jam link that names the Jam.
+fn jam_token(s: &str) -> Option<&str> {
+    let t = s.split_once("socialsession/").or(s.split_once("socialsession:"))?.1;
+    let t = &t[..t.find(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c)).unwrap_or(t.len())];
+    (!t.is_empty()).then_some(t)
+}
+
 fn describe(name: &str, desc: &str) -> pl::ListAttributes {
     pl::ListAttributes { name: Some(name.into()), description: Some(desc.into()), ..Default::default() }
 }
@@ -247,13 +254,51 @@ impl Back {
     /// The Jam this account is in: its link and who's there. `start` opens one if there is none.
     pub(super) async fn jam(&self, start: bool) -> Res<Jam> {
         let v = self.get(if start { "/social-connect/v2/sessions/current_or_new?activate=true" } else { "/social-connect/v2/sessions/current" }).await?;
+        self.jam_of(&v).await
+    }
+
+    /// Goes into someone else's Jam. Takes the short link people share, the long one, or the address inside it.
+    pub(super) async fn join_jam(&self, link: &str) -> Res<Jam> {
+        let mut at = link.trim().to_owned();
+        if at.starts_with("https://spotify.link/") {
+            at = self.http.get(&at).send().await?.url().to_string(); // it leads to the long one
+        }
+        let token = jam_token(&at).ok_or("that's not a Jam link")?;
+        let path = format!("/social-connect/v2/sessions/join/{token}?playback_control=listen_and_control&join_type=deeplinking");
+        let v: Value = serde_json::from_slice(&self.session()?.spclient().request_as_json(&http::Method::POST, &path, None, None).await?)?;
+        self.jam_of(&v).await
+    }
+
+    async fn jam_of(&self, v: &Value) -> Res<Jam> {
         let pick = |a: &str, b: &str| v[a].as_str().or(v[b].as_str()).unwrap_or_default().to_owned();
         let token = pick("join_session_token", "joinSessionToken");
-        let link = pick("join_session_url", "joinSessionUrl");
-        let link = if link.is_empty() && !token.is_empty() { format!("https://open.spotify.com/socialsession/{token}") } else { link };
+        if token.is_empty() {
+            return Err("no Jam in the answer".into());
+        }
+        let known = self.jam_link.lock().unwrap().clone().filter(|k| k.0 == token).map(|k| k.1);
+        let link = match known {
+            Some(l) => l,
+            None => {
+                let l = self.short_link(&format!("spotify:socialsession:{token}")).await.unwrap_or_else(|e| {
+                    note(&format!("jam link: {e}"));
+                    format!("https://open.spotify.com/socialsession/{token}")
+                });
+                *self.jam_link.lock().unwrap() = Some((token, l.clone()));
+                l
+            }
+        };
         let members = v["session_members"].as_array().or(v["sessionMembers"].as_array());
         let people = members.into_iter().flatten().map(|m| m["display_name"].as_str().or(m["displayName"].as_str()).unwrap_or("Someone").to_owned()).collect();
-        if link.is_empty() { Err("no Jam link in the answer".into()) } else { Ok(Jam { id: pick("session_id", "sessionId"), link, people }) }
+        let mine = v["is_session_owner"].as_bool().or(v["isSessionOwner"].as_bool()).unwrap_or(false);
+        Ok(Jam { id: pick("session_id", "sessionId"), link, people, mine })
+    }
+
+    /// The kind of link Spotify's own share buttons give out, which opens the app on any phone or PC.
+    async fn short_link(&self, uri: &str) -> Res<String> {
+        let ask = serde_json::json!({"spotify_uri": uri, "custom_data": [{"key": "app_destination", "value": "socialsession"}]}).to_string();
+        let v: Value = serde_json::from_slice(&self.session()?.spclient().request_as_json(&http::Method::POST, "/url-dispenser/v1/generate-url", None, Some(&ask)).await?)?;
+        let l = v["shareable_url"].as_str().or(v["shareableUrl"].as_str()).unwrap_or_default();
+        if l.starts_with("https://") { Ok(l.into()) } else { Err("no link in the answer".into()) }
     }
 
     pub(super) async fn end_jam(&self, id: &str) -> Res<()> {
@@ -266,6 +311,13 @@ impl Back {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn jam_links_are_understood() {
+        assert_eq!(jam_token("https://open.spotify.com/socialsession/abC-9_x?si=1"), Some("abC-9_x"));
+        assert_eq!(jam_token("spotify:socialsession:abc"), Some("abc"));
+        assert_eq!(jam_token("https://open.spotify.com/track/abc"), None);
+    }
 
     #[test]
     fn home_is_read() {

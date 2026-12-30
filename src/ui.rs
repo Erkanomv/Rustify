@@ -75,6 +75,8 @@ pub struct Ui {
     clips: Vec<Rect>,
     press: Option<u64>,
     pub drag: Option<u64>,
+    /// Where the mouse button went down.
+    pub from: (f32, f32),
     anims: HashMap<u64, f32>,
     scrolls: HashMap<u64, Scroll>,
     covers: Vec<Rect>,
@@ -104,6 +106,7 @@ impl Ui {
             clips: vec![],
             press: None,
             drag: None,
+            from: (0.0, 0.0),
             anims: HashMap::new(),
             scrolls: HashMap::new(),
             covers: vec![],
@@ -117,6 +120,9 @@ impl Ui {
 
     pub fn begin(&mut self, dt: f32) {
         self.dt = dt;
+        if self.i.pressed {
+            self.from = (self.i.x, self.i.y);
+        }
         self.more = false;
         self.wake = f32::MAX;
         self.cursor = Cursor::Arrow;
@@ -198,6 +204,11 @@ impl Ui {
         *v
     }
 
+    /// Puts an eased value somewhere at once.
+    pub fn settle(&mut self, id: u64, v: f32) {
+        self.anims.insert(id, v);
+    }
+
     pub fn wake_in(&mut self, secs: f32) {
         self.wake = self.wake.min(secs.max(0.01));
     }
@@ -219,6 +230,12 @@ impl Ui {
 
     pub fn scroll_to(&mut self, key: u64, y: f32) {
         self.scrolls.insert(key, Scroll { pos: y, target: y, grab: 0.0 });
+    }
+
+    /// Scrolls on while something is dragged to the edge.
+    pub fn nudge(&mut self, key: u64, by: f32) {
+        self.scrolls.entry(key).or_default().target += by;
+        self.more = true;
     }
 
     /// Smooth wheel scrolling with Spotify's overlay scrollbar. Call `scrollbar` after the content with the same key.
@@ -325,6 +342,24 @@ impl Ui {
     }
 
     /// A cover. Until the right size arrives it shows any size already in memory, so there's never a hole.
+    /// A big picture that fills `r` and may be cut off, more at the bottom than at the top. False while it's on its way.
+    pub fn wide(&mut self, pic: &str, r: Rect, alpha: f32) -> bool {
+        const PX: u32 = 1280;
+        let key = pic_key(pic, PX);
+        let Some(age) = self.g.pic(&key, r, 0.0, 0.0) else {
+            self.want.push((pic.to_owned(), PX));
+            return false;
+        };
+        let t = (age / 0.25).min(1.0);
+        self.more |= t < 1.0;
+        let h = (r.w * 9.0 / 16.0).max(r.h);
+        let w = h * 16.0 / 9.0;
+        self.push(r);
+        self.g.pic(&key, rect(r.cx() - w / 2.0, r.y - (h - r.h) * 0.25, w, h), 0.0, alpha * t);
+        self.pop();
+        true
+    }
+
     pub fn pic(&mut self, pic: &str, r: Rect, radius: f32, alpha: f32) {
         if pic.is_empty() {
             self.g.round(r, radius, Color(0x282828, alpha));
