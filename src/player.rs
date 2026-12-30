@@ -36,8 +36,8 @@ pub enum Do {
 }
 
 const HOME: &str = "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip";
-/// How long a song plays before the next one is handed over: early, so that "next" starts at once.
-const HAND_OVER: Duration = Duration::from_secs(3);
+/// How long before the end of a song the next one is handed over, in milliseconds. Enough for it to load.
+const HAND_OVER: u32 = 20_000;
 
 fn home() -> PathBuf {
     dir().join("soloist")
@@ -46,17 +46,28 @@ fn home() -> PathBuf {
 // ---------- the rules, free of any network so they can be tested ----------
 
 /// Turns wishes into Soloist's commands and its events into ours.
+/// Soloist keeps songs handed to it until they're played, even when something else is started, and moves on by itself
+/// at the end of a song. So nothing counts as playing until Soloist confirms it, and leftovers are cleared before every start.
 #[derive(Default)]
 struct Rules {
-    /// The song Rustify wants, and the id Soloist shows for it (it may swap in another release of the same song).
+    /// The song Rustify wants, and the one Soloist is really on (it may swap in another release of the same song).
     cur: String,
     real: String,
+    /// What the last play command asked for: Soloist's context as long as nobody else picks something.
+    mine: String,
+    ctx: String,
+    /// The song handed over to follow this one, and everything waiting in Soloist's own queue.
     queued: Option<String>,
-    /// Asked for a song that hasn't started yet: what was on before, and a leftover being skipped.
-    waiting: Option<(String, Option<String>)>,
+    line: Vec<String>,
+    /// Asked for a song that hasn't started yet: since when, and songs that may flash by before it.
+    waiting: Option<(Instant, Vec<String>)>,
+    /// Soloist went to a song nobody here asked for. Its context tells whether a person picked it.
+    odd: Option<Instant>,
     seek: u32,
     want: bool,
     playing: bool,
+    /// Loaded and not run out, so the same song can start over by jumping to its beginning.
+    live: bool,
     ms: u32,
     len: u32,
     at: Option<Instant>,
@@ -64,10 +75,17 @@ struct Rules {
     active: bool,
     /// The song was picked in Spotify itself, which also decides what follows it.
     outside: bool,
+    /// When Soloist's own shuffle and repeat were last switched off.
+    plain: Option<Instant>,
 }
 
 fn cmd(name: &str) -> Value {
     json!({"type": "command", "command": name})
+}
+
+/// Rustify decides the order of songs, so Soloist's own shuffle and repeat stay off.
+fn plain() -> Vec<Value> {
+    ["set_shuffle", "set_repeat_track", "set_repeat_context"].iter().map(|c| json!({"type": "command", "command": c, "enabled": false})).collect()
 }
 
 impl Rules {
@@ -79,31 +97,43 @@ impl Rules {
         self.len > 0 && self.pos(now) + 3000 >= self.len
     }
 
-    fn wish(&mut self, d: Do) -> Vec<Value> {
+    fn wish(&mut self, d: Do, now: Instant) -> Vec<Value> {
         match d {
             Do::Play(uri, ms) => {
                 let mut out = vec![];
                 if !self.active {
                     out.push(cmd("activate"));
                 }
-                let left = self.queued.take();
-                let mut skipped = None;
-                if left.as_deref() == Some(&uri) && ms == 0 {
-                    out.push(cmd("skip_next")); // it's already loaded
-                } else {
-                    if left.is_some() {
-                        out.push(cmd("skip_next")); // clears the song handed over earlier, or it would play after this one
-                        skipped = left;
-                    }
-                    out.push(json!({"type": "command", "command": "play", "uri": uri}));
+                self.outside = false;
+                self.odd = None;
+                self.want = true;
+                if uri == self.real && self.live && self.waiting.is_none() {
+                    // the same song again
+                    (self.cur, self.ms, self.at, self.handed) = (uri, ms, Some(now), self.queued.is_some());
+                    out.push(json!({"type": "command", "command": "seek", "position_ms": ms}));
+                    out.push(cmd("play"));
+                    return out;
                 }
-                self.waiting = Some((std::mem::take(&mut self.real), skipped));
-                (self.cur, self.seek, self.want, self.playing, self.handed) = (uri, ms, true, false, false);
-                (self.ms, self.len, self.at, self.outside) = (ms, 0, None, false);
+                let mut left = std::mem::take(&mut self.line);
+                left.extend(self.queued.take().filter(|q| !left.contains(q)));
+                if left.len() == 1 && left[0] == uri && ms == 0 {
+                    out.push(cmd("skip_next")); // it's already loaded
+                    left.clear();
+                } else {
+                    out.extend(left.iter().map(|_| cmd("skip_next")));
+                    out.push(json!({"type": "command", "command": "play", "uri": uri}));
+                    self.mine = uri.clone();
+                }
+                left.push(self.real.clone());
+                self.waiting = Some((now, left));
+                (self.cur, self.seek, self.playing, self.handed) = (uri, ms, false, false);
+                (self.ms, self.len, self.at) = (ms, 0, None);
+                self.ctx.clear(); // unknown until Soloist says so again
                 out
             }
             Do::Queue(uri) => {
-                if self.queued.is_some() || self.waiting.is_some() {
+                // with leftovers in the line it would come too late: the end of the song starts it instead
+                if self.queued.is_some() || self.waiting.is_some() || !self.line.is_empty() || uri == self.real {
                     return vec![];
                 }
                 self.queued = Some(uri.clone());
@@ -123,41 +153,68 @@ impl Rules {
         }
     }
 
-    /// The song on Soloist changed. Returns what that means for Rustify, and what to answer.
+    /// Soloist is on this song now. Returns what that means for Rustify, and what to answer.
     fn song(&mut self, uri: &str, now: Instant, ev: &mut Vec<Ev>, out: &mut Vec<Value>) {
-        if uri.is_empty() || uri == self.real {
+        if uri.is_empty() {
             return;
         }
-        if let Some((before, skipped)) = &self.waiting {
-            if uri != self.cur && (uri == before || Some(uri) == skipped.as_deref()) {
-                return; // news about the old song, still on its way
+        if let Some((_, passing)) = &self.waiting {
+            // another release of the same song shows up under its own id, but in the context that was asked for
+            let swapped = self.ctx == self.cur && !passing.iter().any(|p| p == uri);
+            if uri != self.cur && !swapped {
+                return;
             }
             self.waiting = None;
             self.real = uri.to_owned();
+            self.live = true;
             if self.seek > 0 {
                 out.push(json!({"type": "command", "command": "seek", "position_ms": self.seek}));
                 self.seek = 0;
             }
             return;
         }
-        let end = self.near_end(now) && !self.outside;
-        match self.queued.take() {
-            Some(q) if q == uri || end => {
-                (self.cur, self.real) = (q.clone(), uri.to_owned());
-                (self.ms, self.len, self.at, self.handed) = (0, 0, Some(now), false);
-                ev.push(Ev::Advanced(q));
-            }
-            _ if end => {
-                self.real = uri.to_owned();
-                ev.push(Ev::Ended(self.cur.clone()));
-            }
-            _ => {
-                // picked in Spotify on a phone or elsewhere, to play here: follow it
-                (self.cur, self.real) = (uri.to_owned(), uri.to_owned());
-                (self.ms, self.len, self.at, self.handed) = (0, 0, Some(now), false);
-                (self.outside, self.want) = (true, true);
-                ev.push(Ev::Outside(uri.to_owned()));
-            }
+        if uri == self.real {
+            return;
+        }
+        let end = self.near_end(now);
+        self.real = uri.to_owned();
+        self.live = true;
+        if self.queued.as_deref() == Some(uri) {
+            self.queued = None;
+            self.line.retain(|x| x != uri);
+            (self.cur, self.ms, self.len, self.at, self.handed, self.outside) = (uri.to_owned(), 0, 0, Some(now), false, false);
+            ev.push(Ev::Advanced(uri.to_owned()));
+        } else if self.outside {
+            self.follow(now, ev);
+        } else if end && !self.cur.is_empty() {
+            self.odd = None;
+            ev.push(Ev::Ended(self.cur.clone()));
+        } else {
+            self.odd = Some(now);
+        }
+    }
+
+    /// Someone picked this in Spotify, on a phone or elsewhere, to play here.
+    fn follow(&mut self, now: Instant, ev: &mut Vec<Ev>) {
+        self.cur = self.real.clone();
+        (self.ms, self.len, self.at, self.handed) = (0, 0, Some(now), false);
+        (self.outside, self.want, self.queued) = (true, true, None);
+        ev.push(Ev::Outside(self.cur.clone()));
+    }
+
+    /// Settles a song nobody here asked for. Only a new context means a person chose it; otherwise Soloist wandered off,
+    /// and Rustify's own next song takes over.
+    fn settle(&mut self, now: Instant, ev: &mut Vec<Ev>) {
+        let foreign = !self.ctx.is_empty() && self.ctx != self.mine && !["station", "radio", "autoplay"].iter().any(|w| self.ctx.contains(w));
+        if !self.playing || self.odd.is_none() {
+            return;
+        }
+        if foreign {
+            self.odd = None;
+            self.follow(now, ev);
+        } else if !self.cur.is_empty() && self.odd.is_some_and(|t| now.saturating_duration_since(t).as_millis() >= 600) {
+            self.odd = None;
+            ev.push(Ev::Ended(self.cur.clone()));
         }
     }
 
@@ -166,8 +223,9 @@ impl Rules {
         let pos = self.pos(now);
         let end = self.near_end(now);
         self.playing = s == "playing";
+        self.live &= s != "idle";
         (self.ms, self.at) = (pos, Some(now));
-        if self.waiting.is_some() || self.cur.is_empty() || s == "buffering" {
+        if self.waiting.is_some() || self.odd.is_some() || self.cur.is_empty() || s == "buffering" {
             return;
         }
         if self.playing {
@@ -188,44 +246,53 @@ impl Rules {
 
     fn news(&mut self, v: &Value, wall: i64, now: Instant) -> (Vec<Ev>, Vec<Value>) {
         let (mut ev, mut out) = (vec![], vec![]);
+        let uri = |v: &Value| v["uri"].as_str().unwrap_or_default().to_owned();
         match v["type"].as_str().unwrap_or_default() {
             "auth_state" => {
                 let on = v["logged_in"] == true;
                 self.active = v["is_active"] == true;
                 if on {
-                    // the order of songs is Rustify's job
-                    for c in ["set_shuffle", "set_repeat_track", "set_repeat_context"] {
-                        out.push(json!({"type": "command", "command": c, "enabled": false}));
-                    }
+                    out = plain();
+                    out.push(json!({"type": "command", "command": "get_queue", "limit": 20}));
                 }
                 ev.push(Ev::Player(if on { Status::Ready } else { Status::Pair }));
             }
             "device_changed" => self.active = v["is_active"] == true,
+            "context_changed" => self.ctx = uri(&v["context"]),
+            "queue_changed" => {
+                self.line = v["upcoming"].as_array().into_iter().flatten().filter(|x| x["source"] == "queue").map(|x| uri(&x["item"])).collect();
+            }
             "track_changed" => {
-                self.song(v["item"]["uri"].as_str().unwrap_or_default(), now, &mut ev, &mut out);
+                self.song(&uri(&v["item"]), now, &mut ev, &mut out);
                 self.length(&v["item"]);
             }
             "playback_changed" => self.status(v["status"].as_str().unwrap_or_default(), now, &mut ev),
             "position_sync" => {
                 self.position(&v["position"], wall, now);
-                if self.waiting.is_none() && !self.cur.is_empty() && self.playing {
+                if self.waiting.is_none() && self.odd.is_none() && !self.cur.is_empty() && self.playing {
                     ev.push(Ev::Playing(self.cur.clone(), self.ms));
                 }
             }
             "playback_state" => {
                 self.active = v["is_active"] == true;
-                self.song(v["item"]["uri"].as_str().unwrap_or_default(), now, &mut ev, &mut out);
+                self.ctx = uri(&v["context"]);
+                self.song(&uri(&v["item"]), now, &mut ev, &mut out);
                 self.length(&v["item"]);
                 let s = v["status"].as_str().unwrap_or_default();
-                let news = (s == "playing") != self.playing;
                 if self.waiting.is_none() {
-                    if news {
+                    if (s == "playing") != self.playing {
                         self.status(s, now, &mut ev);
                     }
                     self.position(&v["position"], wall, now);
-                    if self.playing && !self.cur.is_empty() {
+                    if self.playing && self.odd.is_none() && !self.cur.is_empty() && !ev.iter().any(|e| matches!(e, Ev::Ended(_))) {
                         ev.push(Ev::Playing(self.cur.clone(), self.ms));
                     }
+                }
+                let o = &v["options"];
+                let odd = o["shuffle"] == true || o["repeat"].as_str().is_some_and(|r| r != "off");
+                if odd && !self.outside && self.plain.is_none_or(|t| now.saturating_duration_since(t).as_secs() >= 2) {
+                    self.plain = Some(now);
+                    out.extend(plain());
                 }
             }
             "error" => {
@@ -239,6 +306,9 @@ impl Rules {
             }
             _ => {}
         }
+        if matches!(v["type"].as_str(), Some("playback_state" | "context_changed")) {
+            self.settle(now, &mut ev);
+        }
         (ev, out)
     }
 
@@ -250,11 +320,26 @@ impl Rules {
         }
     }
 
-    /// When to look again for handing over the next song.
-    fn hand_over(&mut self, now: Instant) -> bool {
-        let due = !self.handed && !self.outside && self.playing && self.waiting.is_none() && !self.cur.is_empty() && self.pos(now) as u128 >= HAND_OVER.as_millis();
-        self.handed |= due;
-        due
+    fn busy(&self) -> bool {
+        self.playing || self.waiting.is_some()
+    }
+
+    /// Looks once a second whether the next song is due, and whether something got stuck.
+    fn tick(&mut self, now: Instant) -> Vec<Ev> {
+        let mut ev = vec![];
+        self.settle(now, &mut ev);
+        if self.waiting.as_ref().is_some_and(|w| now.saturating_duration_since(w.0).as_secs() >= 10) {
+            self.waiting = None;
+            note("player: a song didn't start");
+            ev.push(Ev::Missing(self.cur.clone()));
+        }
+        // late, so that songs queued or shuffled meanwhile still count
+        let left = self.len.saturating_sub(self.pos(now));
+        if !self.handed && !self.outside && self.playing && self.waiting.is_none() && !self.cur.is_empty() && (2000..=HAND_OVER).contains(&left) {
+            self.handed = true;
+            ev.push(Ev::Soon);
+        }
+        ev
     }
 }
 
@@ -465,7 +550,7 @@ async fn session(rx: &mut mpsc::UnboundedReceiver<Do>, say: &impl Fn(Ev), volume
                     }
                     _ => {}
                 }
-                r.wish(d)
+                r.wish(d, Instant::now())
             }
             m = from.next() => {
                 let Some(m) = m else { return Err("the connection closed".into()) };
@@ -476,8 +561,8 @@ async fn session(rx: &mut mpsc::UnboundedReceiver<Do>, say: &impl Fn(Ev), volume
                 ev.into_iter().for_each(say);
                 out
             }
-            _ = tick.tick(), if r.playing && !r.handed => {
-                if r.hand_over(Instant::now()) { say(Ev::Soon) }
+            _ = tick.tick(), if r.busy() => {
+                r.tick(Instant::now()).into_iter().for_each(say);
                 continue
             }
         };
@@ -503,57 +588,101 @@ mod tests {
         json!({"type": "playback_changed", "status": s})
     }
 
+    fn state(uri: &str, ctx: &str, s: &str, ms: u32) -> Value {
+        json!({"type": "playback_state", "status": s, "is_active": true, "item": {"uri": uri, "decorations": {"playback": {"duration_ms": 100_000}}},
+            "context": {"uri": ctx}, "position": {"position_ms": ms, "timestamp_ms": 0, "speed": 1.0}, "options": {"shuffle": false, "repeat": "off"}})
+    }
+
+    fn line(uris: &[&str]) -> Value {
+        json!({"type": "queue_changed", "upcoming": uris.iter().map(|u| json!({"source": "queue", "item": {"uri": u}})).collect::<Vec<_>>()})
+    }
+
     fn started(r: &mut Rules, uri: &str, now: Instant) {
         r.active = true;
-        r.wish(Do::Play(uri.into(), 0));
+        r.wish(Do::Play(uri.into(), 0), now);
         r.news(&song(uri), 0, now);
         let (ev, _) = r.news(&status("playing"), 0, now);
         assert!(matches!(&ev[..], [Ev::Playing(u, 0)] if u == uri));
+    }
+
+    fn after(s: u64) -> Duration {
+        Duration::from_secs(s)
     }
 
     #[test]
     fn the_next_song_follows_without_a_gap_and_skips_at_once() {
         let (mut r, t) = (Rules::default(), Instant::now());
         started(&mut r, "a", t);
-        assert!(!r.hand_over(t) && r.hand_over(t + Duration::from_secs(4)) && !r.hand_over(t + Duration::from_secs(5)));
-        assert_eq!(names(&r.wish(Do::Queue("b".into()))), ["add_to_queue b"]);
-        let (ev, out) = r.news(&song("b"), 0, t + Duration::from_secs(100));
+        assert!(r.tick(t + after(50)).is_empty() && matches!(r.tick(t + after(85))[..], [Ev::Soon]) && r.tick(t + after(86)).is_empty());
+        assert_eq!(names(&r.wish(Do::Queue("b".into()), t)), ["add_to_queue b"]);
+        r.news(&line(&["b"]), 0, t);
+        let (ev, out) = r.news(&song("b"), 0, t + after(100));
         assert!(matches!(&ev[..], [Ev::Advanced(u)] if u == "b") && out.is_empty());
-        r.wish(Do::Queue("c".into()));
-        assert_eq!(names(&r.wish(Do::Play("c".into(), 0))), ["skip_next"]); // next: already there
-        let (ev, _) = r.news(&song("c"), 0, t + Duration::from_secs(101));
-        assert!(ev.is_empty()); // expected, nothing to report
+        r.news(&line(&[]), 0, t);
+        r.wish(Do::Queue("c".into()), t);
+        r.news(&line(&["c"]), 0, t);
+        assert_eq!(names(&r.wish(Do::Play("c".into(), 0), t)), ["skip_next"]); // next: already there
+        assert!(r.news(&song("c"), 0, t + after(101)).0.is_empty()); // expected, nothing to report
     }
 
     #[test]
-    fn another_song_clears_the_one_handed_over() {
+    fn leftovers_are_cleared_and_never_mistaken_for_the_chosen_song() {
         let (mut r, t) = (Rules::default(), Instant::now());
         started(&mut r, "a", t);
-        r.wish(Do::Queue("b".into()));
-        assert_eq!(names(&r.wish(Do::Play("x".into(), 5000))), ["skip_next", "play x"]);
-        assert!(r.news(&song("b"), 0, t).0.is_empty()); // passing through
+        r.news(&line(&["old1", "old2"]), 0, t);
+        assert!(r.wish(Do::Queue("b".into()), t).is_empty()); // it would come after the leftovers
+        assert_eq!(names(&r.wish(Do::Play("x".into(), 5000), t)), ["skip_next", "skip_next", "play x"]);
+        for passing in ["old1", "old2"] {
+            assert!(r.news(&song(passing), 0, t).0.is_empty());
+            assert!(r.news(&status("playing"), 0, t).0.is_empty()); // not shown as x
+        }
         let (ev, out) = r.news(&song("x"), 0, t);
         assert!(ev.is_empty() && out[0]["command"] == "seek" && out[0]["position_ms"] == 5000);
+        // a song that never starts is reported instead of hanging
+        r.wish(Do::Play("y".into(), 0), t);
+        assert!(r.tick(t + after(5)).is_empty() && matches!(&r.tick(t + after(11))[..], [Ev::Missing(u)] if u == "y"));
     }
 
     #[test]
-    fn end_pause_and_other_devices() {
+    fn wandering_off_brings_back_the_list_but_a_picked_song_is_followed() {
         let (mut r, t) = (Rules::default(), Instant::now());
         started(&mut r, "a", t);
-        let end = t + Duration::from_millis(99_500);
-        assert!(matches!(&r.news(&status("idle"), 0, end).0[..], [Ev::Ended(u)] if u == "a"));
+        // Soloist goes on to something similar in the middle: Rustify's next song takes over
+        assert!(r.news(&song("similar"), 0, t + after(30)).0.is_empty());
+        assert!(r.news(&state("similar", "a", "playing", 0), 0, t + after(30)).0.is_empty());
+        assert!(matches!(&r.tick(t + after(31))[..], [Ev::Ended(u)] if u == "a"));
+        // at the end of a song at once
+        started(&mut r, "b", t);
+        assert!(matches!(&r.news(&song("similar2"), 0, t + after(99)).0[..], [Ev::Ended(u)] if u == "b"));
+        // picked on a phone: comes with its own context
+        started(&mut r, "c", t);
+        r.news(&song("phone"), 0, t + after(10));
+        assert!(matches!(&r.news(&state("phone", "spotify:playlist:p", "playing", 0), 0, t + after(10)).0[..], [Ev::Outside(u), ..] if u == "phone"));
+        assert!(r.tick(t + after(85)).is_empty()); // Spotify picks what follows
+        assert!(matches!(&r.news(&song("phone2"), 0, t + after(110)).0[..], [Ev::Outside(_)]));
+        // what was still loaded from last time doesn't replace anything at the start
+        let mut r = Rules::default();
+        assert!(!r.news(&state("last", "spotify:playlist:p", "paused", 0), 0, t).0.iter().any(|e| matches!(e, Ev::Outside(_))));
+    }
+
+    #[test]
+    fn end_pause_repeat_and_errors() {
+        let (mut r, t) = (Rules::default(), Instant::now());
+        started(&mut r, "a", t);
+        assert!(matches!(&r.news(&status("idle"), 0, t + Duration::from_millis(99_500)).0[..], [Ev::Ended(u)] if u == "a"));
         started(&mut r, "a2", t);
-        assert!(matches!(&r.news(&status("paused"), 0, t + Duration::from_secs(10)).0[..], [Ev::Paused(_, 10_000)]));
-        started(&mut r, "a3", t);
-        assert!(matches!(&r.news(&song("phone"), 0, t + Duration::from_secs(10)).0[..], [Ev::Outside(u)] if u == "phone"));
-        assert!(!r.hand_over(t + Duration::from_secs(50))); // Spotify picks what follows
-        assert!(matches!(&r.news(&song("phone2"), 0, t + Duration::from_secs(110)).0[..], [Ev::Outside(_)]));
+        assert!(matches!(&r.news(&status("paused"), 0, t + after(10)).0[..], [Ev::Paused(_, 10_000)]));
+        assert_eq!(names(&r.wish(Do::Play("a2".into(), 0), t)), ["seek", "play"]); // the same song again
         // another release of the same song is still that song
-        r.wish(Do::Play("b".into(), 0));
-        r.news(&song("b-remaster"), 0, t);
-        assert!(matches!(&r.news(&status("playing"), 0, t).0[..], [Ev::Playing(u, _)] if u == "b"));
+        r.wish(Do::Play("b".into(), 0), t);
+        let (ev, _) = r.news(&state("b-remaster", "b", "playing", 0), 0, t);
+        assert!(matches!(&ev[..], [Ev::Playing(u, _), ..] if u == "b"));
+        // Soloist's own shuffle and repeat are switched off, but not in a loop
+        let mut v = state("b-remaster", "b", "playing", 0);
+        v["options"]["repeat"] = "context".into();
+        assert!(r.news(&v, 0, t).1.len() == 3 && r.news(&v, 0, t).1.is_empty());
         // refused songs are reported, and a missing login isn't mistaken for one
-        r.wish(Do::Play("c".into(), 0));
+        r.wish(Do::Play("c".into(), 0), t);
         assert!(matches!(&r.news(&json!({"type": "error", "message": "nope"}), 0, t).0[..], [Ev::Missing(u)] if u == "c"));
         assert!(matches!(&r.news(&json!({"type": "error", "message": "command requires authentication"}), 0, t).0[..], [Ev::Player(Status::Pair)]));
     }
@@ -592,22 +721,30 @@ mod tests {
         assert!(rt.block_on(p.set_up("two words", &http)).is_err());
         rt.block_on(p.set_up("made-up-key", &http)).unwrap();
         until("ready", 10, &|e| matches!(e, Ev::Player(Status::Ready)));
+        std::thread::sleep(Duration::from_millis(200)); // time to hear about the leftovers
         p.send(Do::Play("a".into(), 0));
-        until("a plays", 5, &|e| matches!(e, Ev::Playing(u, _) if u == "a"));
+        until("a plays, past the leftovers", 5, &|e| matches!(e, Ev::Playing(u, _) if u == "a"));
         p.send(Do::Pause);
         until("paused", 5, &|e| matches!(e, Ev::Paused(..)));
         p.send(Do::Resume);
         until("resumed", 5, &|e| matches!(e, Ev::Playing(..)));
         until("wants the next one", 8, &|e| matches!(e, Ev::Soon));
         p.send(Do::Queue("b".into()));
-        p.send(Do::Seek(10_500));
+        p.send(Do::Seek(22_500));
         until("b follows by itself", 5, &|e| matches!(e, Ev::Advanced(u) if u == "b"));
-        until("wants the next one", 8, &|e| matches!(e, Ev::Soon));
-        p.send(Do::Queue("c".into()));
-        p.send(Do::Play("c".into(), 0));
-        until("skipped to c", 5, &|e| matches!(e, Ev::Playing(u, _) if u == "c"));
-        p.send(Do::Seek(11_000));
-        until("c ends", 5, &|e| matches!(e, Ev::Ended(u) if u == "c"));
+        for (i, u) in ["c", "d", "e", "f"].into_iter().enumerate() {
+            p.send(Do::Play(u.into(), 0)); // skipping quickly
+            if i == 3 {
+                until("skipped to f", 5, &|e| {
+                    assert!(!matches!(e, Ev::Outside(_) | Ev::Ended(_) | Ev::Advanced(_)));
+                    matches!(e, Ev::Playing(u, _) if u == "f")
+                });
+            }
+        }
+        p.send(Do::Seek(23_000));
+        until("f ends", 5, &|e| matches!(e, Ev::Ended(u) if u == "f"));
+        p.send(Do::Play("g".into(), 0));
+        until("g instead of a similar song", 5, &|e| matches!(e, Ev::Playing(u, _) if u == "g"));
         p.send(Do::Forget);
         until("forgot the key", 5, &|e| matches!(e, Ev::Player(Status::NeedKey)));
         assert!(!home().join("data").exists());

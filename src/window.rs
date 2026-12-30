@@ -17,7 +17,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
@@ -262,6 +262,7 @@ pub fn run(demo: bool, away: bool) -> Result<()> {
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, name, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1360, 840, None, None, Some(inst), None)?;
         let dark = 1i32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cyBottomHeight: 1, ..Default::default() }); // keeps Windows' shadow; the picture hides the rest
 
         let addr = hwnd.0 as isize;
         let wake = move || {
@@ -456,43 +457,43 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         };
         match m {
             WM_NCCALCSIZE if wp.0 != 0 => {
-                // keep Windows' invisible resize edges, drop its title bar
-                let p = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
-                let top = p.rgrc[0].top;
-                if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME.0 == 0 {
-                    return done;
-                }
-                DefWindowProcW(hwnd, m, wp, lp);
-                p.rgrc[0].top = top;
-                if IsZoomed(hwnd).as_bool() {
+                // our picture covers the whole window, so Windows has no edge left to draw a line on
+                if IsZoomed(hwnd).as_bool() && GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0 {
+                    let r = &mut (*(lp.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0];
                     let dpi = GetDpiForWindow(hwnd);
-                    p.rgrc[0].top += GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    let d = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    (r.left, r.top, r.right, r.bottom) = (r.left + d, r.top + d, r.right - d, r.bottom - d);
                 }
                 return done;
             }
             WM_NCHITTEST => {
-                let r = DefWindowProcW(hwnd, m, wp, lp);
-                if r.0 as u32 != HTCLIENT {
-                    return r;
-                }
                 let (x, y) = xy(lp);
                 let mut p = POINT { x, y };
                 let _ = ScreenToClient(hwnd, &mut p);
+                let mut c = RECT::default();
+                let _ = GetClientRect(hwnd, &mut c);
                 let zoomed = IsZoomed(hwnd).as_bool();
-                return with(|s| {
+                let hit = with(|s| {
                     if s.app.full {
-                        return LRESULT(HTCLIENT as isize);
+                        return HTCLIENT;
                     }
+                    let e = if zoomed { 0 } else { (5.0 * s.ui.g.scale) as i32 };
+                    let (l, r, t, b) = (p.x < e, p.x >= c.right - e, p.y < e, p.y >= c.bottom - e);
                     let (x, y) = (p.x as f32 / s.ui.g.scale, p.y as f32 / s.ui.g.scale);
-                    if y < 5.0 && !zoomed {
-                        LRESULT(HTTOP as isize)
-                    } else if y < 64.0 && !s.hot.iter().any(|r| r.has(x, y)) && s.ui.drag.is_none() {
-                        LRESULT(HTCAPTION as isize)
-                    } else {
-                        LRESULT(HTCLIENT as isize)
+                    match (l, r, t, b) {
+                        (true, _, true, _) => HTTOPLEFT,
+                        (_, true, true, _) => HTTOPRIGHT,
+                        (true, _, _, true) => HTBOTTOMLEFT,
+                        (_, true, _, true) => HTBOTTOMRIGHT,
+                        (true, ..) => HTLEFT,
+                        (_, true, ..) => HTRIGHT,
+                        (_, _, true, _) => HTTOP,
+                        (.., true) => HTBOTTOM,
+                        _ if y < 64.0 && !s.hot.iter().any(|r| r.has(x, y)) && s.ui.drag.is_none() => HTCAPTION,
+                        _ => HTCLIENT,
                     }
-                })
-                .unwrap_or(r);
+                });
+                return LRESULT(hit.unwrap_or(HTCLIENT) as isize);
             }
             WM_NCLBUTTONDOWN => {
                 with(|s| {
