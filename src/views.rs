@@ -2126,7 +2126,7 @@ fn sung(app: &mut App, ui: &mut Ui, r: Rect, t: &Arc<Track>, l: &[Line], left: O
     let off = ui.ease(id((key, "at")), goal, if looking { 16.0 } else { 8.0 });
     let anchor = if off == goal { px(r.y + r.h * 0.36) } else { r.y + r.h * 0.36 };
     let mut moving = false;
-    ui.g.glide(true);
+    ui.g.glide(off != goal); // costs more, so only while the lines move
     for (i, x) in l.iter().enumerate() {
         let far = i.abs_diff(at.unwrap_or(0));
         let y = anchor + ys[i] - off;
