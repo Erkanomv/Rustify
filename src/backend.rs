@@ -1282,6 +1282,9 @@ mod tests {
     #[ignore]
     fn account() {
         use std::time::Instant;
+        let p = spotify_prefs();
+        println!("Spotify app: {} folders of local files, crossfade {:?}", p.folders.len(), p.crossfade);
+        println!("{} files in them", sound::scan(&p.folders).len());
         let (tx, rx) = std::sync::mpsc::channel();
         let (etx, erx) = std::sync::mpsc::channel();
         std::thread::spawn(move || run(rx, etx, || {}));
