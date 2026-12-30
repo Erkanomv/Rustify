@@ -2,14 +2,15 @@
 <h1 align="center">Rustify</h1>
 <p align="center">A light Spotify player for Windows, written in Rust.</p>
 
-Rustify looks and works like Spotify's desktop app, but draws everything itself with Direct2D instead of running a browser.
+Rustify works the way Spotify's desktop app does, but draws everything itself with Direct2D instead of running a browser.
 
 ## Use it
 
 1. You need Spotify Premium and Windows 10 or 11.
 2. Run `Rustify.exe` and click **Log in with Spotify**. Spotify's own login page opens in your browser, so Rustify never sees your password.
+3. Press play on a song. The first time, Rustify helps you set up [Soloist](https://developer.spotify.com/personal/documentation/soloist), Spotify's own background player, which makes the sound. You create a free key for it on Spotify's site, paste it in, and pick Rustify once in the Spotify app's device list.
 
-Everything it keeps (login, pictures, recently played songs) sits in the `data` folder next to `Rustify.exe`. The login is encrypted for your Windows account.
+Everything it keeps (login, Soloist and its key, pictures, recently played songs) sits in the `data` folder next to `Rustify.exe`. The login is encrypted for your Windows account.
 
 | Keys | |
 |---|---|
@@ -33,6 +34,6 @@ Install [Rust](https://rustup.rs) with the Visual Studio C++ tools, then run `bu
 
 ## Good to know
 
-Rustify isn't made by or affiliated with Spotify. It plays through [librespot](https://github.com/librespot-org/librespot), an unofficial library. Spotify's terms don't allow unofficial players, so using it carries some risk for your account.
+Rustify isn't made by or affiliated with Spotify. The sound comes from Spotify's official Soloist, which Rustify downloads from Spotify during setup and keeps up to date. Your library, search and lyrics come through [librespot](https://github.com/librespot-org/librespot), an unofficial library. Spotify doesn't approve it, so using it carries some risk for your account.
 
 Lyrics come from Spotify and [LRCLIB](https://lrclib.net). The font is [Figtree](https://github.com/erikdkennedy/figtree) (SIL Open Font License, see `assets`).

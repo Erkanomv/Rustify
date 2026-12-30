@@ -273,7 +273,7 @@ impl Ui {
     pub fn icon_btn(&mut self, key: u64, icon: &'static str, cx: f32, cy: f32, size: f32, c: Color, tip: &str) -> Hit {
         let h = self.button(key, Rect::centered(cx, cy, size.max(32.0), size.max(32.0)));
         let t = self.ease(key, if h.over { 1.0 } else { 0.0 }, 22.0);
-        let lit = if c == SUB { WHITE } else if c == GREEN { Color(0x3be477, 1.0) } else { c };
+        let lit = if c == SUB { WHITE } else if c == RUST { Color(0xff9560, 1.0) } else { c };
         let k = if h.held { 0.98 } else { 1.0 + 0.04 * t };
         self.g.icon(icon, Rect::centered(cx, cy, size * k, size * k), c.mix(lit, t).a(if h.held { 0.7 } else { 1.0 }));
         if h.over && !tip.is_empty() {
@@ -282,12 +282,12 @@ impl Ui {
         h
     }
 
-    /// The green (or white) round play button.
+    /// The rust-coloured (or white) round play button.
     pub fn play_btn(&mut self, key: u64, cx: f32, cy: f32, d: f32, playing: bool, bg: Color, alpha: f32) -> Hit {
         let h = self.button(key, Rect::centered(cx, cy, d, d));
         let t = self.ease(key, if h.over { 1.0 } else { 0.0 }, 22.0);
         let k = if h.held { 1.0 } else { 1.0 + 0.04 * t };
-        let c = if bg == GREEN { GREEN.mix(Color(0x3be477, 1.0), t) } else { bg };
+        let c = if bg == RUST { RUST.mix(Color(0xff9560, 1.0), t) } else { bg };
         self.g.circle(cx, cy, d / 2.0 * k, c.a(alpha));
         let s = if d <= 32.0 { 16.0 } else { 24.0 } * k;
         self.g.icon(if playing { "pause" } else { "play" }, Rect::centered(cx, cy, s, s), BLACK.a(alpha));
@@ -470,7 +470,7 @@ impl Field {
                     continue;
                 }
                 Key::Char('V') => {
-                    let s: String = paste().chars().filter(|c| !c.is_control()).take(300).collect();
+                    let s: String = paste().chars().filter(|c| !c.is_control()).take(4096).collect();
                     self.insert(&s);
                     continue;
                 }

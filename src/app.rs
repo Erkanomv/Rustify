@@ -2,6 +2,7 @@
 use crate::backend::{Cmd, Ev};
 use crate::model::*;
 use crate::ui::{Field, Ui, id, pic_key};
+use crate::player::Status;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,6 +15,8 @@ pub enum Route {
     Page(String),
     Shelf(String, usize),
     Lyrics,
+    /// Getting Spotify's player running.
+    Setup,
 }
 
 #[derive(Clone, Debug)]
@@ -37,6 +40,9 @@ pub enum Act {
     JumpQueue(usize),
     Copy(String),
     Login,
+    SetUp,
+    ForgetKey,
+    Web(&'static str),
     Logout,
     Menu(f32, f32, Vec<(String, &'static str, Act)>),
     Forget(String),
@@ -147,6 +153,12 @@ pub struct App {
     pub full: bool,
     pub mute: f32,
     pub demo: bool,
+    pub player: Status,
+    /// The next song already plays: don't ask for it again.
+    running: bool,
+    /// Play was pressed before the player was up: starts as soon as it is.
+    soon: bool,
+    pub key: Field,
     typed_at: Option<Instant>,
     pub now: i64,
     tx: Box<dyn Fn(Cmd)>,
@@ -206,6 +218,10 @@ impl App {
             full: false,
             mute: 0.0,
             demo,
+            player: Status::Working("Starting the player"),
+            running: false,
+            soon: false,
+            key: Field::default(),
             typed_at: None,
             now: unix_now(),
             tx,
@@ -294,8 +310,40 @@ impl App {
                     self.next(true);
                 }
             }
+            Ev::Advanced(uri) => {
+                // it already plays, so only the screen has to follow; if the queue changed meanwhile, that wins
+                if self.set.repeat != 2 && self.p.peek(self.set.repeat).is_some_and(|t| t.uri == uri) {
+                    self.running = true;
+                }
+                self.next(true);
+                self.running = false;
+            }
+            Ev::Outside(uri) => self.send(Cmd::Outside(uri)),
+            Ev::Here(t) => {
+                self.running = true;
+                self.play_from(vec![t], 0, Named::default());
+                self.running = false;
+            }
+            Ev::Player(s) => {
+                if s == Status::Ready {
+                    self.send(Cmd::Volume(self.set.volume));
+                    if self.player != s && *self.route() == Route::Setup {
+                        self.say("All set, music plays through Rustify now");
+                        self.acts.push(Act::Go(Route::Home));
+                    }
+                } else if self.player == Status::Ready {
+                    // it stopped; the song starts again from here on play
+                    self.p.set_pos(self.p.pos());
+                    (self.p.playing, self.p.loaded) = (false, false);
+                }
+                let go = s == Status::Ready && std::mem::take(&mut self.soon);
+                self.player = s;
+                if go && let Some(t) = self.p.cur.clone() {
+                    self.start(t, self.p.pos());
+                }
+            }
             Ev::Soon => {
-                if let Some(t) = self.p.peek(self.set.repeat) {
+                if let Some(t) = if self.set.repeat == 2 { self.p.cur.clone() } else { self.p.peek(self.set.repeat) } {
                     self.send(Cmd::Preload(t.uri.clone()));
                 }
             }
@@ -359,7 +407,20 @@ impl App {
     // ---------- playing ----------
 
     fn start(&mut self, t: Arc<Track>, ms: u32) {
-        self.send(Cmd::Play(t.uri.clone(), ms));
+        if !self.running {
+            if self.player != Status::Ready && !self.demo {
+                self.p.cur = Some(t);
+                self.p.set_pos(ms);
+                (self.p.playing, self.p.loaded) = (false, false);
+                if matches!(self.player, Status::Working(_)) {
+                    self.soon = true;
+                } else {
+                    self.acts.push(Act::Go(Route::Setup));
+                }
+                return;
+            }
+            self.send(Cmd::Play(t.uri.clone(), ms));
+        }
         self.send(Cmd::Art(t.uri.clone(), t.cover.clone()));
         self.p.cur = Some(t.clone());
         self.p.set_pos(ms);
@@ -605,6 +666,11 @@ impl App {
                 self.waiting_login = true;
                 self.send(Cmd::Login);
             }
+            Act::SetUp => {
+                let key = std::mem::take(&mut self.key).text;
+                self.send(Cmd::SetUp(key));
+            }
+            Act::ForgetKey => self.send(Cmd::ForgetKey),
             Act::Logout => {
                 self.send(Cmd::Logout);
                 self.p.playing = false;
@@ -637,7 +703,7 @@ impl App {
                 self.dirty_set = true;
                 self.win.push(a);
             }
-            a @ (Act::Full | Act::Quit | Act::Minimize | Act::Maximize | Act::Copy(_)) => self.win.push(a),
+            a @ (Act::Full | Act::Quit | Act::Minimize | Act::Maximize | Act::Copy(_) | Act::Web(_)) => self.win.push(a),
         }
     }
 

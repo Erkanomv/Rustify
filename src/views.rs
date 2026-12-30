@@ -2,6 +2,7 @@
 use crate::app::*;
 use crate::gfx::*;
 use crate::model::*;
+use crate::player::Status;
 use crate::ui::*;
 use std::sync::Arc;
 
@@ -177,7 +178,7 @@ fn top_bar(app: &mut App, ui: &mut Ui, w: f32) -> Vec<Rect> {
     let edge = browse.x - 20.0 - if app.field.text.is_empty() { 0.0 } else { 34.0 };
     let tx = s.x + 48.0;
     if app.field.text.is_empty() {
-        ui.g.text("What do you want to play?", 16.0, W::Regular, tx, cy, edge - tx, if app.field.focus { Color(0x7c7c7c, 1.0) } else { SUB });
+        ui.g.text("Songs, artists, albums, playlists", 16.0, W::Regular, tx, cy, edge - tx, if app.field.focus { Color(0x7c7c7c, 1.0) } else { SUB });
     } else if ui.icon_btn(id("clear"), "close", browse.x - 36.0, cy, 20.0, SUB, "Clear search field").click {
         app.field.set("");
         app.field.focus = true;
@@ -425,7 +426,7 @@ fn lib_cover(ui: &mut Ui, i: &LibItem, r: Rect, a: f32) {
 
 /// The Liked Songs tile: purple to mint, with a heart.
 fn liked_cover(ui: &mut Ui, r: Rect) {
-    ui.g.blend(r, 4.0, (r.x, r.y), (r.right(), r.bottom()), &[(0.0, Color(0x4a1ff0, 1.0)), (0.5, Color(0x7d6fe0, 1.0)), (1.0, Color(0xc0ecd7, 1.0))]);
+    ui.g.blend(r, 4.0, (r.x, r.y), (r.right(), r.bottom()), &[(0.0, Color(0x8c2f14, 1.0)), (0.5, Color(0xd9602b, 1.0)), (1.0, Color(0xf7bf85, 1.0))]);
     let s = r.w * 0.42;
     ui.g.icon("heart", Rect::centered(r.cx(), r.cy(), s, s), WHITE);
 }
@@ -526,7 +527,7 @@ fn library(app: &mut App, ui: &mut Ui, r: Rect) {
         if open {
             let tx = c.right() + 12.0;
             let tw = rr.right() - tx - if playing && app.p.playing { 32.0 } else { 8.0 };
-            ui.g.text(&it.title, 16.0, W::Regular, tx, rr.y + 21.0, tw, if playing { GREEN } else { WHITE });
+            ui.g.text(&it.title, 16.0, W::Regular, tx, rr.y + 21.0, tw, if playing { RUST } else { WHITE });
             let what = match it.kind {
                 Kind::Artist => "Artist".to_string(),
                 Kind::Album => format!("Album • {}", it.owner),
@@ -534,12 +535,12 @@ fn library(app: &mut App, ui: &mut Ui, r: Rect) {
             };
             let mut sx = tx;
             if it.kind == Kind::Liked {
-                ui.g.icon("pin", rect(tx, rr.y + 38.0, 12.0, 12.0), GREEN);
+                ui.g.icon("pin", rect(tx, rr.y + 38.0, 12.0, 12.0), RUST);
                 sx += 16.0;
             }
             ui.g.text(&what, 14.0, W::Regular, sx, rr.y + 44.5, tw - (sx - tx), SUB);
             if playing && app.p.playing {
-                ui.g.icon("vol2", Rect::centered(rr.right() - 18.0, rr.cy(), 16.0, 16.0), GREEN);
+                ui.g.icon("vol2", Rect::centered(rr.right() - 18.0, rr.cy(), 16.0, 16.0), RUST);
             }
             if h.over {
                 ui.g.round(c, 4.0, BLACK.a(0.5));
@@ -579,6 +580,7 @@ fn main_view(app: &mut App, ui: &mut Ui, r: Rect) {
             Some(Page::Artist(a)) => artist_page(app, ui, r, &a),
             None => pending(app, ui, r, &u),
         },
+        Route::Setup => setup(app, ui, r),
         Route::Lyrics => {}
     }
     ui.pop();
@@ -617,7 +619,7 @@ fn heading(ui: &mut Ui, s: &str, x: f32, bottom: f32, w: f32) -> f32 {
 }
 
 fn tone(app: &App, cover: &str, kind: Kind) -> Color {
-    Color(if kind == Kind::Liked { 0x5038a0 } else { app.tints.get(cover).copied().unwrap_or(0x535353) }, 1.0)
+    Color(if kind == Kind::Liked { 0x8a3a1c } else { app.tints.get(cover).copied().unwrap_or(0x535353) }, 1.0)
 }
 
 fn list_page(app: &mut App, ui: &mut Ui, r: Rect, l: &List) {
@@ -708,7 +710,7 @@ fn list_page(app: &mut App, ui: &mut Ui, r: Rect, l: &List) {
 }
 
 fn sticky(app: &mut App, ui: &mut Ui, r: Rect, p: f32, uri: &str, title: &str, playing: bool) {
-    if ui.play_btn(id("sticky play"), r.x + p + 24.0, r.y + 32.0, 48.0, playing, GREEN, 1.0).click {
+    if ui.play_btn(id("sticky play"), r.x + p + 24.0, r.y + 32.0, 48.0, playing, RUST, 1.0).click {
         app.acts.push(Act::PlayList(uri.into()));
     }
     ui.g.text(title, 24.0, W::Bold, r.x + p + 56.0, r.y + 32.0, r.w - 2.0 * p - 72.0, WHITE);
@@ -716,16 +718,16 @@ fn sticky(app: &mut App, ui: &mut Ui, r: Rect, p: f32, uri: &str, title: &str, p
 
 /// Play, shuffle and more, under a page's header.
 fn actions(app: &mut App, ui: &mut Ui, r: Rect, cy: f32, p: f32, uri: &str, playing: bool, name: &str) {
-    if ui.play_btn(id("page play"), r.x + p + 28.0, cy, 56.0, playing, GREEN, 1.0).click {
+    if ui.play_btn(id("page play"), r.x + p + 28.0, cy, 56.0, playing, RUST, 1.0).click {
         app.acts.push(Act::PlayList(uri.into()));
     }
     let x = r.x + p + 56.0 + p + 16.0;
     let on = app.set.shuffle;
-    if ui.icon_btn(id("page shuffle"), "shuffle", x, cy, 32.0, if on { GREEN } else { SUB }, &format!("{} shuffle for {name}", if on { "Disable" } else { "Enable" })).click {
+    if ui.icon_btn(id("page shuffle"), "shuffle", x, cy, 32.0, if on { RUST } else { SUB }, &format!("{} shuffle for {name}", if on { "Disable" } else { "Enable" })).click {
         app.acts.push(Act::Shuffle);
     }
     if on {
-        ui.g.circle(x, cy + 22.0, 2.0, GREEN);
+        ui.g.circle(x, cy + 22.0, 2.0, RUST);
     }
     let x = x + 32.0 + p;
     if ui.icon_btn(id("page more"), "dots", x, cy, 28.0, SUB, &format!("More options for {name}")).click {
@@ -786,7 +788,7 @@ fn bars(ui: &mut Ui, cx: f32, cy: f32, on: bool) {
     for i in 0..4 {
         let f = i as f32;
         let h = if on { 4.0 + 9.0 * ((t * (5.0 + f * 1.7) + f * 1.9).sin() * 0.5 + 0.5) } else { 3.0 };
-        ui.g.fill(rect(cx - 7.0 + f * 4.0, cy + 7.0 - h, 2.5, h), GREEN);
+        ui.g.fill(rect(cx - 7.0 + f * 4.0, cy + 7.0 - h, 2.5, h), RUST);
     }
     if on {
         ui.wake_in(1.0 / 30.0);
@@ -839,7 +841,7 @@ fn track_row(app: &mut App, ui: &mut Ui, r: Rect, cols: &Cols, tracks: &[Arc<Tra
     } else if cur && app.p.playing {
         bars(ui, ix, cy, true);
     } else {
-        ui.g.text_mid(&n.to_string(), 16.0, W::Regular, ix, cy, if cur { GREEN } else { SUB });
+        ui.g.text_mid(&n.to_string(), 16.0, W::Regular, ix, cy, if cur { RUST } else { SUB });
     }
     let (mut x, w) = cols.title;
     let end = x + w;
@@ -847,7 +849,7 @@ fn track_row(app: &mut App, ui: &mut Ui, r: Rect, cols: &Cols, tracks: &[Arc<Tra
         ui.pic(&t.cover, rect(x, cy - 20.0, 40.0, 40.0), 4.0, 1.0);
         x += 52.0;
     }
-    ui.g.text(&t.title, 16.0, W::Regular, x, cy - 10.0, end - x, if cur { GREEN } else { WHITE });
+    ui.g.text(&t.title, 16.0, W::Regular, x, cy - 10.0, end - x, if cur { RUST } else { WHITE });
     let mut ax = x;
     if t.explicit {
         explicit(ui, ax, cy + 11.5);
@@ -889,10 +891,10 @@ fn track_row(app: &mut App, ui: &mut Ui, r: Rect, cols: &Cols, tracks: &[Arc<Tra
     }
 }
 
-/// The green tick of a liked song, or the plus that adds it.
+/// The rust-coloured tick of a liked song, or the plus that adds it.
 fn like_btn(ui: &mut Ui, key: u64, cx: f32, cy: f32, size: f32, liked: bool) -> bool {
     if liked {
-        let h = ui.icon_btn(key, "check_bg", cx, cy, size, GREEN, "Remove from Liked Songs");
+        let h = ui.icon_btn(key, "check_bg", cx, cy, size, RUST, "Remove from Liked Songs");
         ui.g.icon("check", Rect::centered(cx, cy, size, size), BLACK);
         h.click
     } else {
@@ -912,6 +914,76 @@ fn track_menu(app: &mut App, t: &Arc<Track>, x: f32, y: f32) {
     m.push(("Go to album".into(), "note", Act::Go(Route::Page(t.album.uri.clone()))));
     m.push(("Copy song link".into(), "share", Act::Copy(web_link(&t.uri))));
     app.acts.push(Act::Menu(x, y, m));
+}
+
+// ---------- getting the player running ----------
+
+fn setup(app: &mut App, ui: &mut Ui, r: Rect) {
+    let w = (r.w - 64.0).min(560.0);
+    let x = r.cx() - w / 2.0;
+    let mut y = r.y + ((r.h - 440.0) / 2.0).max(32.0);
+    let ready = app.player == Status::Ready;
+    let paired = matches!(app.player, Status::Pair | Status::Ready);
+    ui.g.text("Turn on the sound", 32.0, W::Black, x, y + 20.0, w, WHITE);
+    let t = ui.g.block("Rustify plays music through Soloist, Spotify's own background player. You set it up once.", 16.0, W::Regular, w, 0);
+    ui.g.draw_block(&t, x, y + 48.0, SUB);
+    y += 64.0 + t.h + 16.0;
+    let mut step = |ui: &mut Ui, n: &str, title: &str, text: &str, on: bool, done: bool| -> f32 {
+        let c = if on || done { WHITE } else { Color(0x7c7c7c, 1.0) };
+        ui.g.circle(x + 16.0, y + 16.0, 16.0, if done { RUST } else { HILITE });
+        if done { ui.g.icon("check", rect(x + 6.0, y + 6.0, 20.0, 20.0), BLACK) } else { ui.g.text_mid(n, 14.0, W::Bold, x + 16.0, y + 16.0, c) }
+        ui.g.text(title, 16.0, W::Bold, x + 48.0, y + 16.0, w - 48.0, c);
+        let t = ui.g.block(text, 14.0, W::Regular, w - 48.0, 0);
+        ui.g.draw_block(&t, x + 48.0, y + 32.0, SUB);
+        let top = y + 32.0 + t.h + 12.0;
+        y = top + if on && n != "3" { 60.0 } else { 8.0 };
+        top
+    };
+    let busy = matches!(app.player, Status::Working(_));
+    let ask = !paired && !busy;
+    let b = step(ui, "1", "Get your key", "Log in on Spotify's page, accept its terms if you agree, and create a Soloist key. It's yours alone, so don't share it.", ask, paired || busy);
+    if ask {
+        let (h, _) = ui.chip(id("get key"), "Open Spotify's key page", x + 48.0, b + 16.0, true, None, true);
+        if h.click {
+            app.acts.push(Act::Web("https://developer.spotify.com/dashboard/soloist"));
+        }
+    }
+    let b = step(ui, "2", "Paste it here", "Rustify then downloads Soloist from Spotify and starts it.", !paired, paired);
+    if ask {
+        let f = rect(x + 48.0, b, w - 48.0 - 100.0, 40.0);
+        let h = ui.hit(id("key"), f);
+        if h.over {
+            ui.cursor = Cursor::Text;
+        }
+        ui.g.round(f, 4.0, HILITE);
+        ui.g.outline(f, 4.0, if app.key.focus { 2.0 } else { 1.0 }, if app.key.focus { WHITE } else { Color(0x7c7c7c, 1.0) });
+        if app.key.text.is_empty() {
+            ui.g.text("Soloist key", 14.0, W::Regular, f.x + 12.0, f.cy(), f.w, Color(0x8a8a8a, 1.0));
+        }
+        // dots, like any secret
+        let n = |i: usize| app.key.text[..i].chars().count() * '\u{2022}'.len_utf8();
+        let dots = Field { text: "\u{2022}".repeat(app.key.text.chars().count()), caret: n(app.key.caret), anchor: n(app.key.anchor), focus: app.key.focus };
+        field_text(ui, &dots, 14.0, f.x + 12.0, f.cy(), f.w - 24.0);
+        if ui.i.pressed {
+            app.key.focus = h.over;
+            if h.over {
+                (app.field.focus, app.lib_find.focus) = (false, false);
+            }
+        }
+        let on = !app.key.text.is_empty();
+        if ui.chip(id("set up"), "Set up", f.right() + 12.0, f.cy(), on, None, true).0.click && on {
+            app.acts.push(Act::SetUp);
+        }
+    } else if let Status::Working(s) = app.player {
+        ui.g.text(s, 14.0, W::Bold, x + 48.0, b + 14.0, w, WHITE);
+    }
+    let b = step(ui, "3", "Choose Rustify in Spotify", "Open the Spotify app, click the devices button at the bottom right, and pick Rustify. After this one time you don't need the Spotify app any more.", app.player == Status::Pair, ready);
+    if app.player == Status::Pair || app.player == Status::Working("Starting the player") {
+        let (h, _) = ui.chip(id("other key"), "Use another key", x + 48.0, b + 16.0, false, None, true);
+        if h.click {
+            app.acts.push(Act::ForgetKey);
+        }
+    }
 }
 
 // ---------- cards ----------
@@ -949,7 +1021,7 @@ fn card(app: &mut App, ui: &mut Ui, x: f32, y: f32, w: f32, c: &Card, slot: u64)
     let a = if playing { 1.0 } else { t };
     if a > 0.0 {
         ui.g.shadow(Rect::centered(bx, by, bw, bw), bw / 2.0, 8.0, 8.0, 0.3 * a);
-        ui.play_btn(id((key, "play")), bx, by, bw, playing, GREEN, a);
+        ui.play_btn(id((key, "play")), bx, by, bw, playing, RUST, a);
     }
     if h.over {
         app.fetch(&c.uri);
@@ -1063,7 +1135,7 @@ fn home(app: &mut App, ui: &mut Ui, r: Rect) {
         let playing = app.p.ctx.uri == t.uri && app.p.playing;
         ui.g.text(&t.title, 14.0, W::Bold, tr.x + 56.0, tr.cy(), tw - 64.0 - if hot || playing { 44.0 } else { 0.0 }, WHITE);
         if e > 0.0 {
-            ui.play_btn(id((k, 2)), play.cx(), play.cy(), 32.0, playing, GREEN, e);
+            ui.play_btn(id((k, 2)), play.cx(), play.cy(), 32.0, playing, RUST, e);
         } else if playing {
             bars(ui, play.cx(), play.cy(), true);
         }
@@ -1154,8 +1226,8 @@ fn artist_page(app: &mut App, ui: &mut Ui, r: Rect, a: &Artist) {
 // ---------- search ----------
 
 const GENRES: [(&str, u32); 16] = [
-    ("Pop", 0x148a08), ("Hip-Hop", 0xbc5900), ("Rock", 0xe91429), ("Dance/Electronic", 0x477d95), ("Indie", 0x608108), ("R&B", 0xdc148c), ("Latin", 0xe1118c), ("Metal", 0x777777),
-    ("Chill", 0xb06239), ("Workout", 0x777777), ("Party", 0x8c1932), ("Focus", 0x503750), ("Sleep", 0x1e3264), ("Jazz", 0xb02897), ("Classical", 0x7d4b32), ("Gaming", 0xe8115b),
+    ("Pop", 0x30775a), ("Hip-Hop", 0x6f3077), ("Rock", 0x6b7730), ("Dance/Electronic", 0x305677), ("Indie", 0x773041), ("R&B", 0x307734), ("Latin", 0x493077), ("Metal", 0x775d30),
+    ("Chill", 0x307772), ("Workout", 0x773068), ("Party", 0x537730), ("Focus", 0x303e77), ("Sleep", 0x773730), ("Jazz", 0x30774c), ("Classical", 0x603077), ("Gaming", 0x777530),
 ];
 
 fn browse(app: &mut App, ui: &mut Ui, r: Rect) {
@@ -1231,7 +1303,7 @@ fn results(app: &mut App, ui: &mut Ui, r: Rect, q: &str) {
             ui.g.text(&sub, 14.0, W::Regular, c.x, b.y + 183.0, half - 110.0, SUB);
             let pb = Rect::centered(b.right() - 44.0, b.bottom() - 44.0 + 8.0 * (1.0 - t), 48.0, 48.0);
             if t > 0.0 {
-                ui.play_btn(id("top play"), pb.cx(), pb.cy(), 48.0, false, GREEN, t);
+                ui.play_btn(id("top play"), pb.cx(), pb.cy(), 48.0, false, RUST, t);
             }
             if hot && ui.i.released {
                 if pb.has(ui.i.x, ui.i.y) { app.acts.push(play) } else if h.click { app.acts.push(act) }
@@ -1292,7 +1364,7 @@ fn small_row(app: &mut App, ui: &mut Ui, r: Rect, tracks: &[Arc<Track>], i: usiz
         go |= ui.button(id((key, "p")), c).click;
     }
     let w = r.w - 60.0 - 110.0;
-    ui.g.text(&t.title, 16.0, W::Regular, r.x + 60.0, r.cy() - 10.0, w, if cur { GREEN } else { WHITE });
+    ui.g.text(&t.title, 16.0, W::Regular, r.x + 60.0, r.cy() - 10.0, w, if cur { RUST } else { WHITE });
     let mut x = r.x + 60.0;
     if t.explicit {
         explicit(ui, x, r.cy() + 11.5);
@@ -1427,7 +1499,7 @@ fn queue(app: &mut App, ui: &mut Ui, r: Rect) {
             ui.g.icon("play", Rect::centered(c.cx(), c.cy(), 20.0, 20.0), WHITE);
         }
         let green = app.is_cur(&t.uri) && matches!(act, Act::Toggle);
-        ui.g.text(&t.title, 16.0, W::Regular, rr.x + 68.0, rr.cy() - 10.0, rr.w - 110.0, if green { GREEN } else { WHITE });
+        ui.g.text(&t.title, 16.0, W::Regular, rr.x + 68.0, rr.cy() - 10.0, rr.w - 110.0, if green { RUST } else { WHITE });
         ui.g.text(&t.artist_line(), 14.0, W::Regular, rr.x + 68.0, rr.cy() + 12.0, rr.w - 110.0, SUB);
         if let Some(d) = drop
             && h.over
@@ -1556,7 +1628,7 @@ fn bar(app: &mut App, ui: &mut Ui, r: Rect) {
     let dim = Color(0x4d4d4d, 1.0);
     let base = if has { SUB } else { dim };
     let sh = app.set.shuffle;
-    if ui.icon_btn(id("shuffle"), "shuffle", mid - 88.0, cy, 16.0, if sh { GREEN } else { base }, if sh { "Disable shuffle" } else { "Enable shuffle" }).click {
+    if ui.icon_btn(id("shuffle"), "shuffle", mid - 88.0, cy, 16.0, if sh { RUST } else { base }, if sh { "Disable shuffle" } else { "Enable shuffle" }).click {
         app.acts.push(Act::Shuffle);
     }
     if ui.icon_btn(id("prev"), "prev", mid - 48.0, cy, 16.0, base, "Previous").click && has {
@@ -1574,12 +1646,12 @@ fn bar(app: &mut App, ui: &mut Ui, r: Rect) {
     }
     let rp = app.set.repeat;
     let tip = ["Enable repeat", "Enable repeat one", "Disable repeat"][rp as usize % 3];
-    if ui.icon_btn(id("repeat"), if rp == 2 { "repeat1" } else { "repeat" }, mid + 88.0, cy, 16.0, if rp > 0 { GREEN } else { base }, tip).click {
+    if ui.icon_btn(id("repeat"), if rp == 2 { "repeat1" } else { "repeat" }, mid + 88.0, cy, 16.0, if rp > 0 { RUST } else { base }, tip).click {
         app.acts.push(Act::Repeat);
     }
     for (on, x) in [(sh, mid - 88.0), (rp > 0, mid + 88.0)] {
         if on {
-            ui.g.circle(x, cy + 14.0, 2.0, GREEN);
+            ui.g.circle(x, cy + 14.0, 2.0, RUST);
         }
     }
 
@@ -1609,11 +1681,11 @@ fn bar(app: &mut App, ui: &mut Ui, r: Rect) {
     let cy = r.y + 44.0;
     let on_ly = *app.route() == Route::Lyrics;
     let btn = |app: &mut App, ui: &mut Ui, name: &'static str, x: f32, on: bool, tip: &str, act: Act| {
-        if ui.icon_btn(id(("bar", name)), name, r.w - x, cy, 16.0, if on { GREEN } else { SUB }, tip).click {
+        if ui.icon_btn(id(("bar", name)), name, r.w - x, cy, 16.0, if on { RUST } else { SUB }, tip).click {
             app.acts.push(act);
         }
         if on {
-            ui.g.circle(r.w - x, cy + 14.0, 2.0, GREEN);
+            ui.g.circle(r.w - x, cy + 14.0, 2.0, RUST);
         }
     };
     btn(app, ui, "mic", 253.0, on_ly, "Lyrics", if on_ly { Act::Back } else { Act::Go(Route::Lyrics) });
@@ -1640,7 +1712,7 @@ fn bar(app: &mut App, ui: &mut Ui, r: Rect) {
 fn slider(ui: &mut Ui, r: Rect, f: f32, hot: bool) {
     ui.g.round(r, 2.0, Color(0x4d4d4d, 1.0));
     if f > 0.0 {
-        ui.g.round(rect(r.x, r.y, (r.w * f).max(4.0), r.h), 2.0, if hot { GREEN } else { WHITE });
+        ui.g.round(rect(r.x, r.y, (r.w * f).max(4.0), r.h), 2.0, if hot { RUST } else { WHITE });
     }
     if hot {
         ui.g.circle(r.x + r.w * f, r.cy(), 6.0, WHITE);
@@ -1706,7 +1778,7 @@ fn login(app: &mut App, ui: &mut Ui, w: f32, h: f32) {
     ui.g.text_mid("Your Spotify Premium account, in a light player.", 16.0, W::Regular, cx, cy - 44.0, SUB);
     let r = Rect::centered(cx, cy + 20.0, 280.0, 48.0);
     let hit = ui.button(id("login"), r);
-    ui.g.round(r, 24.0, if hit.over { Color(0x3be477, 1.0) } else { GREEN });
+    ui.g.round(r, 24.0, if hit.over { Color(0xff9560, 1.0) } else { RUST });
     ui.g.text_mid(if app.waiting_login { "Open the login page again" } else { "Log in with Spotify" }, 16.0, W::Bold, cx, r.cy(), BLACK);
     let note = if app.waiting_login { "Finish logging in in your browser. Rustify continues by itself." } else { "Opens Spotify's own login page in your browser. Rustify never sees your password." };
     ui.g.text_mid(note, 14.0, W::Regular, cx, cy + 72.0, SUB);

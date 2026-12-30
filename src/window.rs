@@ -2,6 +2,7 @@
 use crate::app::*;
 use crate::backend::{Cmd, Ev};
 use crate::gfx::*;
+use crate::player::Status;
 use crate::model::*;
 use crate::ui::*;
 use crate::{demo, smtc, views};
@@ -19,7 +20,7 @@ use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
@@ -95,6 +96,11 @@ impl State {
                 app.drop_open = true;
                 app.typed();
             }
+        } else if app.key.focus {
+            app.key.edit(i, paste, copy);
+            if i.keys.contains(&Key::Enter) && !app.key.text.is_empty() {
+                app.acts.push(Act::SetUp);
+            }
         } else if app.lib_find.focus {
             app.lib_find.edit(i, paste, copy);
             if i.keys.contains(&Key::Esc) {
@@ -119,7 +125,7 @@ impl State {
         for k in &i.keys {
             match k {
                 Key::Char('L' | 'K') => {
-                    (app.field.focus, app.drop_open, app.lib_find.focus) = (true, true, false);
+                    (app.field.focus, app.drop_open, app.lib_find.focus, app.key.focus) = (true, true, false, false);
                     (app.field.anchor, app.field.caret) = (0, app.field.text.len());
                 }
                 Key::Char('+') => app.acts.push(Act::Zoom(app.set.zoom + 0.05)),
@@ -159,6 +165,14 @@ pub fn shot(args: &[String]) -> Result<()> {
                     "album" => acts.push(u("album:demo2")),
                     "artist" => acts.push(u("artist:demo1")),
                     "liked" => acts.push(Act::Go(Route::Page(LIKED.into()))),
+                    "setup" => {
+                        acts.push(Act::Go(Route::Setup));
+                        st.app.player = match opt("--player", "").as_str() {
+                            "key" => Status::NeedKey,
+                            "pair" => Status::Pair,
+                            _ => Status::Working("Starting the player"),
+                        };
+                    }
                     "browse" => acts.push(Act::Go(Route::Browse)),
                     "search" => acts.push(Act::Go(Route::Search("ar".into()))),
                     "lyrics" => acts.push(Act::Go(Route::Lyrics)),
@@ -369,6 +383,10 @@ unsafe fn tick(hwnd: HWND) -> Result<()> {
                     });
                 }
                 Act::Full => full(hwnd),
+                Act::Web(url) => {
+                    let url: Vec<u16> = url.encode_utf16().chain([0]).collect();
+                    ShellExecuteW(None, w!("open"), PCWSTR(url.as_ptr()), None, None, SW_SHOWNORMAL);
+                }
                 Act::Zoom(_) => {
                     let dpi = GetDpiForWindow(hwnd) as f32 / 96.0;
                     with(|s| {

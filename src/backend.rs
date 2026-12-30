@@ -1,13 +1,9 @@
 //! Everything that waits: Spotify's servers, the audio, the disk. The window only sends wishes here and hears back.
 use crate::gfx::{Pixels, decode, tint};
 use crate::model::*;
+use crate::player::{Do, Player, Status};
 use librespot_core::authentication::Credentials;
-use librespot_core::cache::Cache;
-use librespot_core::{Session, SessionConfig, SpotifyId, SpotifyUri};
-use librespot_playback::audio_backend;
-use librespot_playback::config::{AudioFormat, Bitrate, PlayerConfig};
-use librespot_playback::mixer::{Mixer, MixerConfig, softmixer::SoftMixer};
-use librespot_playback::player::{Player, PlayerEvent};
+use librespot_core::{Session, SessionConfig, SpotifyId};
 use librespot_protocol::autoplay_context_request::AutoplayContextRequest;
 use librespot_protocol::extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery};
 use librespot_protocol::extension_kind::ExtensionKind;
@@ -36,6 +32,10 @@ pub enum Cmd {
     Resume,
     Seek(u32),
     Volume(f32),
+    /// The user's own Soloist key: get the player running with it.
+    SetUp(String),
+    ForgetKey,
+    Outside(String),
     Like(String, bool),
     /// The list is running out: what plays after it (the list, songs just played).
     More(String, Vec<String>),
@@ -54,7 +54,13 @@ pub enum Ev {
     Playing(String, u32),
     Paused(String, u32),
     Ended(String),
-    /// The song is nearly over: have the next one ready.
+    /// The next song started by itself, right after the last one.
+    Advanced(String),
+    /// A song picked in Spotify itself plays here now: first its id, then the song.
+    Outside(String),
+    Here(Arc<Track>),
+    Player(Status),
+    /// The song is running: hand over the next one, so it can follow without a gap.
     Soon,
     Missing(String),
     More(String, Vec<Arc<Track>>),
@@ -68,8 +74,7 @@ struct Back {
     wake: Box<dyn Fn() + Send + Sync>,
     http: reqwest::Client,
     session: Mutex<Option<Session>>,
-    player: Mutex<Option<Arc<Player>>>,
-    mixer: SoftMixer,
+    player: Player,
     tracks: Mutex<HashMap<String, Arc<Track>>>,
     from_disk: Mutex<HashSet<String>>,
     pages: Semaphore,
@@ -78,15 +83,30 @@ struct Back {
 }
 
 pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + Sync + 'static) {
+    if log::set_logger(&Warnings).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
+    }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("runtime");
     let _in = rt.enter();
+    let http = reqwest::Client::builder().user_agent("Rustify").timeout(Duration::from_secs(15)).build().expect("web client");
+    let volume = load::<Settings>("settings.json").unwrap_or_default().volume;
+    let player = Player::start(
+        {
+            let (tx, wake) = (tx.clone(), wake.clone());
+            move |e| {
+                let _ = tx.send(e);
+                wake();
+            }
+        },
+        http.clone(),
+        volume,
+    );
     let b = Arc::new(Back {
         tx,
         wake: Box::new(wake),
-        http: reqwest::Client::builder().user_agent("Rustify").timeout(Duration::from_secs(15)).build().expect("web client"),
+        http,
         session: Mutex::new(None),
-        player: Mutex::new(None),
-        mixer: SoftMixer::open(MixerConfig::default()).expect("mixer"),
+        player,
         tracks: Mutex::new(HashMap::new()),
         from_disk: Mutex::new(HashSet::new()),
         pages: Semaphore::new(6),
@@ -99,17 +119,30 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
         let b = b.clone();
         match cmd {
             // these must keep their order, so they run right here; none of them waits
-            Cmd::Play(uri, ms) => b.play(&uri, ms),
-            Cmd::Preload(uri) => b.with_player(|p| drop(SpotifyUri::from_uri(&uri).map(|u| p.preload(u)))),
-            Cmd::Pause => b.with_player(|p| p.pause()),
-            Cmd::Resume => b.with_player(|p| p.play()),
-            Cmd::Seek(ms) => b.with_player(|p| p.seek(ms)),
-            Cmd::Volume(v) => b.mixer.set_volume((v.clamp(0.0, 1.0) * 65535.0) as u16),
+            Cmd::Play(uri, ms) => b.player.send(Do::Play(uri, ms)),
+            Cmd::Preload(uri) => b.player.send(Do::Queue(uri)),
+            Cmd::Pause => b.player.send(Do::Pause),
+            Cmd::Resume => b.player.send(Do::Resume),
+            Cmd::Seek(ms) => b.player.send(Do::Seek(ms)),
+            Cmd::Volume(v) => b.player.send(Do::Volume(v)),
+            Cmd::SetUp(key) => drop(rt.spawn(async move {
+                b.say(Ev::Player(Status::Working("Getting Soloist from Spotify")));
+                if let Err(e) = b.player.set_up(&key, &b.http).await {
+                    b.say(Ev::Say(e));
+                    b.say(Ev::Player(Status::NeedKey));
+                }
+            })),
             Cmd::Save(s, tints) => {
                 save("settings.json", &s);
                 save("tints.json", &tints);
             }
             Cmd::Login => drop(rt.spawn(b.login())),
+            Cmd::ForgetKey => b.player.send(Do::Forget),
+            Cmd::Outside(uri) => drop(rt.spawn(async move {
+                if let Some(t) = b.tracks(&[uri]).await.ok().and_then(|mut t| t.pop()) {
+                    b.say(Ev::Here(t));
+                }
+            })),
             Cmd::Logout => b.logout(),
             Cmd::Open(uri) => drop(rt.spawn(async move { b.open(uri).await })),
             Cmd::Search(q) => drop(rt.spawn(async move {
@@ -206,19 +239,11 @@ impl Back {
                 id
             })
         });
-        let audio = dir().join("audio");
-        let tmp = dir().join("tmp");
-        let _ = std::fs::create_dir_all(&tmp);
-        let cache = Cache::new(None, None, Some(audio), Some(2 << 30)).ok(); // songs you replay start from the disk, 2 GB at most
-        let s = Session::new(SessionConfig { device_id, tmp_dir: tmp, ..Default::default() }, cache);
+        let s = Session::new(SessionConfig { device_id, ..Default::default() }, None);
         s.connect(c, false).await?;
         let keep = Credentials { username: Some(s.username()), auth_type: librespot_protocol::authentication::AuthenticationType::AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS, auth_data: s.auth_data() };
         block_in_place(|| save_login(&keep));
-        if let Some(p) = &*self.player.lock().unwrap() {
-            p.set_session(s.clone());
-        }
         *self.session.lock().unwrap() = Some(s.clone());
-        self.make_player();
         let me = s.username();
         let name = self.names([me.clone()].into()).await.remove(&me).unwrap_or(me);
         self.say(Ev::Ready(name));
@@ -269,7 +294,7 @@ impl Back {
     }
 
     fn logout(&self) {
-        self.with_player(|p| p.stop());
+        self.player.send(Do::Forget);
         if let Some(s) = self.session.lock().unwrap().take() {
             s.shutdown();
         }
@@ -277,53 +302,6 @@ impl Back {
         let _ = std::fs::remove_file(dir().join("library.json"));
         let _ = std::fs::remove_dir_all(dir().join("pages"));
         self.from_disk.lock().unwrap().clear();
-    }
-
-    // ---------- playing ----------
-
-    fn make_player(self: &Arc<Self>) {
-        let mut slot = self.player.lock().unwrap();
-        if slot.as_ref().is_some_and(|p| !p.is_invalid()) {
-            return;
-        }
-        let Ok(s) = self.session() else { return };
-        let Some(sink) = audio_backend::find(None) else { return };
-        let cfg = PlayerConfig { bitrate: Bitrate::Bitrate320, normalisation: true, ..Default::default() };
-        let p = Player::new(cfg, s, self.mixer.get_soft_volume(), move || sink(None, AudioFormat::default()));
-        let mut events = p.get_player_event_channel();
-        *slot = Some(p);
-        drop(slot);
-        let b = self.clone();
-        tokio::spawn(async move {
-            while let Some(e) = events.recv().await {
-                let u = |t: SpotifyUri| t.to_uri().unwrap_or_default();
-                b.say(match e {
-                    PlayerEvent::Playing { track_id, position_ms, .. } | PlayerEvent::PositionCorrection { track_id, position_ms, .. } => Ev::Playing(u(track_id), position_ms),
-                    PlayerEvent::Paused { track_id, position_ms, .. } => Ev::Paused(u(track_id), position_ms),
-                    PlayerEvent::EndOfTrack { track_id, .. } => Ev::Ended(u(track_id)),
-                    PlayerEvent::TimeToPreloadNextTrack { .. } => Ev::Soon,
-                    PlayerEvent::Unavailable { track_id, .. } => Ev::Missing(u(track_id)),
-                    _ => continue,
-                });
-            }
-        });
-    }
-
-    fn play(self: &Arc<Self>, uri: &str, ms: u32) {
-        self.make_player(); // comes back if the sound card had taken the old one down
-        match (SpotifyUri::from_uri(uri), self.session()) {
-            (Ok(u), Ok(_)) => self.with_player(|p| p.load(u, true, ms)),
-            _ => {
-                self.say(Ev::Paused(uri.into(), ms));
-                self.say(Ev::Say("Still connecting to Spotify, try again in a moment".into()));
-            }
-        }
-    }
-
-    fn with_player(&self, f: impl FnOnce(&Player)) {
-        if let Some(p) = &*self.player.lock().unwrap() {
-            f(p);
-        }
     }
 
     // ---------- songs, albums, artists ----------
@@ -616,26 +594,36 @@ impl Back {
 
     // ---------- search ----------
 
+    /// Asks for songs; the artists and albums are the ones those songs belong to, playlists come from the library.
     async fn search(&self, q: &str) -> Res<Found> {
         let s = self.session()?;
-        let token = s.login5().auth_token().await?;
-        let r = self.http.get("https://api.spotify.com/v1/search").bearer_auth(token.access_token).query(&[("q", q), ("type", "track,artist,album,playlist"), ("limit", "20"), ("market", &s.country())]).send().await?.error_for_status()?;
-        let v: Value = serde_json::from_slice(&r.bytes().await?)?;
-        let list = |k: &str| v[k]["items"].as_array().into_iter().flatten().filter(|x| !x.is_null()).cloned().collect::<Vec<_>>();
-        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-        let pic = |v: &Value| v["images"].as_array().and_then(|a| a.first()).map(|i| short(i["url"].as_str().unwrap_or_default())).unwrap_or_default();
-        let named = |v: &Value| Named { name: text(&v["name"]), uri: text(&v["uri"]) };
-        let artists = |v: &Value| v["artists"].as_array().into_iter().flatten().map(named).collect::<Vec<_>>();
-        let card = |v: &Value, sub: String, round| Card { uri: text(&v["uri"]), title: text(&v["name"]), sub, cover: pic(v), round };
-        let tracks: Vec<Arc<Track>> = list("tracks")
-            .iter()
-            .map(|t| Arc::new(Track { uri: text(&t["uri"]), title: text(&t["name"]), artists: artists(t), album: named(&t["album"]), ms: t["duration_ms"].as_u64().unwrap_or(0) as u32, explicit: t["explicit"] == true, cover: pic(&t["album"]), added: 0 }))
-            .collect();
+        let enc: String = q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else if b == b' ' { "+".into() } else { format!("%{b:02X}") }).collect();
+        let c = s.spclient().get_context(&format!("spotify:search:{enc}")).await?;
+        let uris: Vec<String> = c.pages.iter().flat_map(|p| &p.tracks).map(|t| t.uri().to_owned()).collect();
+        let tracks = self.tracks(&uris).await?;
+        let mut artists: Vec<(Named, usize)> = vec![];
+        let mut albums: Vec<Card> = vec![];
+        for t in &tracks {
+            for a in &t.artists {
+                match artists.iter_mut().find(|x| x.0.uri == a.uri) {
+                    Some(x) => x.1 += 1,
+                    None => artists.push((a.clone(), 1)),
+                }
+            }
+            if !albums.iter().any(|c| c.uri == t.album.uri) {
+                albums.push(Card { uri: t.album.uri.clone(), title: t.album.name.clone(), sub: t.artists.first().map(|a| a.name.clone()).unwrap_or_default(), cover: t.cover.clone(), round: false });
+            }
+        }
+        artists.sort_by_key(|(a, n)| std::cmp::Reverse((a.name.to_lowercase() == q, a.name.to_lowercase().starts_with(q), *n)));
+        artists.truncate(12);
+        let ids: Vec<String> = artists.into_iter().map(|a| a.0.uri).collect();
+        let faces = self.batch::<meta::Artist>(ExtensionKind::ARTIST_V4, &ids).await.unwrap_or_default();
+        let lib: Library = block_in_place(|| load("library.json")).unwrap_or_default();
         Ok(Found {
             tracks,
-            artists: list("artists").iter().map(|a| card(a, "Artist".into(), true)).collect(),
-            albums: list("albums").iter().map(|a| card(a, artists(a).first().map(|x| x.name.clone()).unwrap_or_default(), false)).collect(),
-            playlists: list("playlists").iter().map(|p| card(p, text(&p["owner"]["display_name"]), false)).collect(),
+            artists: ids.iter().filter_map(|u| faces.get(u).map(|a| artist_card(u.clone(), a))).collect(),
+            albums,
+            playlists: lib.items.into_iter().filter(|i| i.kind == Kind::Playlist && i.title.to_lowercase().contains(q)).map(|i| Card { uri: i.uri, title: i.title, sub: i.owner, cover: i.cover, round: false }).collect(),
         })
     }
 
@@ -954,6 +942,21 @@ fn trim_pictures() {
     }
 }
 
+/// Passes librespot's own warnings on to the log file.
+struct Warnings;
+
+impl log::Log for Warnings {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Warn && m.target().starts_with("librespot")
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            note(&format!("{}: {}", r.target(), r.args()));
+        }
+    }
+    fn flush(&self) {}
+}
+
 /// What went wrong, for finding problems later. Starts over past 200 KB.
 pub fn note(s: &str) {
     let path = dir().join("log.txt");
@@ -993,5 +996,65 @@ mod tests {
     fn words() {
         assert_eq!(lrc("[ar:x]\n[00:01.50] one\n[01:00.00]\nnoise"), [(1500, "one".into()), (60_000, "♪".into())]);
         assert_eq!(plain("a <a href=\"x\">b</a> &amp; c"), "a b & c");
+    }
+
+    /// Talks to the real account, silently and without changing anything in it. Prints only counts and times.
+    /// Needs RUSTIFY_DATA to hold a copy of a logged-in data folder: `cargo test --release account -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn account() {
+        use std::time::Instant;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (etx, erx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || run(rx, etx, || {}));
+        let send = |c: Cmd| tx.send(c).unwrap();
+        let start = Instant::now();
+        let wait = |what: &str, secs: u64, f: &mut dyn FnMut(Ev) -> Option<String>| {
+            let t = Instant::now();
+            while let Ok(e) = erx.recv_timeout(Duration::from_secs(secs).saturating_sub(t.elapsed())) {
+                if let Some(s) = f(e) {
+                    println!("{what}: {:.0} ms, {s}", t.elapsed().as_secs_f32() * 1000.0);
+                    return true;
+                }
+            }
+            println!("{what}: NOTHING after {secs} s");
+            false
+        };
+        assert!(wait("login", 20, &mut |e| matches!(e, Ev::Ready(_)).then(String::new)));
+        let mut lib = Library::default();
+        wait("library", 20, &mut |e| if let Ev::Library(l) = e { lib = l; Some(format!("{} items", lib.items.len())) } else { None });
+        println!("ready after {:.1} s", start.elapsed().as_secs_f32());
+        let mut album = String::new();
+        for q in ["hello", "daft punk", "zzqqxxyy"] {
+            send(Cmd::Search(q.into()));
+            wait("search", 12, &mut |e| match e {
+                Ev::Found(_, f) => {
+                    album = f.albums.first().map_or(album.clone(), |a| a.uri.clone());
+                    let pics = f.tracks.iter().filter(|t| !t.cover.is_empty()).count();
+                    Some(format!("{} songs ({pics} covers), {} artists, {} albums, {} playlists", f.tracks.len(), f.artists.len(), f.albums.len(), f.playlists.len()))
+                }
+                Ev::Say(s) => Some(s),
+                _ => None,
+            });
+        }
+        for uri in [album, "spotify:artist:4tZwfgrHOc3mvqYlEYSvVi".into()] {
+            for _ in 0..2 {
+                send(Cmd::Open(uri.clone()));
+                wait("page", 12, &mut |e| match e {
+                    Ev::Page(Page::List(l)) => Some(format!("album, {} songs, cover {}", l.tracks.len(), !l.cover.is_empty())),
+                    Ev::Page(Page::Artist(a)) => Some(format!("artist, {} top, {:?}", a.top.len(), a.shelves.iter().map(|s| s.cards.len()).collect::<Vec<_>>())),
+                    _ => None,
+                });
+            }
+        }
+        let mut songs = vec![];
+        send(Cmd::Open(crate::app::LIKED.into()));
+        wait("liked", 12, &mut |e| if let Ev::Page(Page::List(l)) = e { songs = l.tracks; Some(songs.len().to_string()) } else { None });
+        for t in songs.iter().take(6) {
+            send(Cmd::Lyrics(t.clone()));
+            wait("lyrics", 12, &mut |e| if let Ev::Lyrics(_, l) = e { Some(format!("{} lines", l.len())) } else { None });
+        }
+        send(Cmd::More(songs[0].uri.clone(), songs.iter().take(5).map(|t| t.uri.clone()).collect()));
+        wait("similar songs", 12, &mut |e| if let Ev::More(_, t) = e { Some(t.len().to_string()) } else { None });
     }
 }

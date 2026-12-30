@@ -5,6 +5,7 @@ mod demo;
 mod gfx;
 mod icons;
 mod model;
+mod player;
 mod smtc;
 mod ui;
 mod views;
