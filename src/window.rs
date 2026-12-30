@@ -156,6 +156,7 @@ impl State {
 // ---------- checking the look without showing a window ----------
 
 /// `--shot out.png [--view playlist] [--size 1354x827] [--scale 1.052] [--at x,y]` draws the demo into a file.
+/// With `--real` it draws the library in RUSTIFY_DATA instead, a page of it with `--view spotify:...`.
 pub fn shot(args: &[String]) -> Result<()> {
     let opt = |k: &str, d: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned().unwrap_or(d.to_owned());
     let pair = |s: String, by: char| -> (f32, f32) { s.split_once(by).map_or((-1.0, -1.0), |(a, b)| (a.parse().unwrap_or(-1.0), b.parse().unwrap_or(-1.0))) };
@@ -163,7 +164,8 @@ pub fn shot(args: &[String]) -> Result<()> {
     let mut g = Gfx::new()?;
     g.scale = opt("--scale", "1.052").parse().unwrap_or(1.0);
     g.attach_offscreen(w as u32, h as u32)?;
-    let mut st = state(g, true, || {});
+    let real = args.iter().any(|a| a == "--real");
+    let mut st = state(g, !real, || {});
     st.app.set.lib_open = opt("--lib", "open") == "open";
     st.app.set.right = opt("--right", "1").parse().unwrap_or(1);
     let (x, y) = pair(opt("--at", ""), ',');
@@ -171,7 +173,7 @@ pub fn shot(args: &[String]) -> Result<()> {
     let view = opt("--view", "playlist");
     let scroll: f32 = opt("--scroll", "0").parse().unwrap_or(0.0);
     for n in 0..70 {
-        std::thread::sleep(Duration::from_millis(4));
+        std::thread::sleep(Duration::from_millis(if real { 200 } else { 4 })); // real pages come over the network
         match n {
             10 => {
                 let u = |s: &str| Act::Go(Route::Page(format!("spotify:{s}")));
@@ -191,8 +193,9 @@ pub fn shot(args: &[String]) -> Result<()> {
                     }
                     "browse" => acts.push(Act::Go(Route::Browse)),
                     "settings" => {
-                        st.app.set.eq = [5.0, 2.0, -1.5, 0.0, 2.5, 4.0];
-                        st.app.set.eq_on = true;
+                        if !real {
+                            (st.app.set.eq, st.app.set.eq_on) = ([5.0, 2.0, -1.5, 0.0, 2.5, 4.0], true);
+                        }
                         acts.push(Act::Go(Route::Settings));
                     }
                     "pick" => {
@@ -204,7 +207,7 @@ pub fn shot(args: &[String]) -> Result<()> {
                     "banner" => acts.push(u("playlist:demo0")),
                     "custom" => st.app.lib_drag = Some("spotify:playlist:demo6".into()),
                     "sort" => st.app.sort_menu = Some((300.0, 180.0, true)),
-                    "search" => acts.push(Act::Go(Route::Search("ar".into()))),
+                    "search" => acts.push(Act::Go(Route::Search(opt("--find", "ar")))),
                     "lyrics" => acts.push(Act::Go(Route::Lyrics)),
                     "full" => st.app.full = true,
                     "login" => (st.app.demo, st.app.need_login) = (false, true),
@@ -213,19 +216,23 @@ pub fn shot(args: &[String]) -> Result<()> {
                         (st.app.field.focus, st.app.drop_open) = (true, true);
                         st.app.typed();
                     }
+                    page if page.starts_with("spotify:") => acts.push(Act::Go(Route::Page(page.into()))),
                     _ => {}
                 }
-                if opt("--play", "yes") == "yes" {
+                if !real && opt("--play", "yes") == "yes" {
                     acts_play(&mut st.app);
                 }
             }
-            25 => st.app.acts.push(Act::Seek(74_000)),
+            25 if !real => st.app.acts.push(Act::Seek(74_000)),
             45 => st.ui.i.right = opt("--menu", "") == "yes",
             30 if scroll > 0.0 => {
                 let k = id(("main", st.app.here));
                 st.ui.scroll_to(k, scroll);
             }
             _ => {}
+        }
+        if real {
+            st.app.lib.face.clear(); // these pictures get shown around
         }
         st.ui.more = false;
         st.frame()?;
