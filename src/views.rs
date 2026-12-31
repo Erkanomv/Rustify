@@ -10,6 +10,7 @@ use crate::ui::*;
 use std::sync::Arc;
 
 mod fresh;
+pub mod veil;
 
 const TOP: f32 = 64.0;
 const BAR: f32 = 88.0;
@@ -18,8 +19,36 @@ const GAP: f32 = 8.0;
 /// Draws one frame. Returns the areas of the title bar that react to clicks, so the rest can drag the window.
 pub fn draw(app: &mut App, ui: &mut Ui) -> Vec<Rect> {
     let (w, h) = (ui.g.size.0 as f32 / ui.g.scale, ui.g.size.1 as f32 / ui.g.scale);
+    if app.restart_soon && !app.mini && !app.full && let Some((n, Step::Ready)) = &app.news {
+        app.veil = Some(Veil::new(Fold::Closing, &n.version));
+        app.restart_soon = false;
+    }
+    veil::step(app, ui);
+    let Some(v) = &app.veil else { return screen(app, ui, w, h) };
+    // nothing under the curtain reacts, and once it's closed nothing under it is drawn
+    let keep = std::mem::take(&mut ui.i);
+    if veil::shut(v, v.since.elapsed().as_secs_f32(), app.set.still) < 1.0 {
+        screen(app, ui, w, h);
+    } else {
+        looks(app, ui);
+    }
+    ui.i = keep;
+    veil::draw(app, ui, w, h);
+    vec![]
+}
+
+/// The window's shape, the look and the fonts, as set.
+fn looks(app: &App, ui: &mut Ui) {
     // its panels stand 8 inside and are 18 round, so both curves share a centre
     ui.g.window = if app.set.classic || app.full || app.zoomed { 0.0 } else { 26.0 };
+    ui.fresh = !app.set.classic;
+    ui.g.soft_look = ui.fresh;
+    ui.g.set_blur(app.set.blur);
+    ui.g.set_fonts(&app.set.font, if app.set.lyrics_font.is_empty() { &app.set.font } else { &app.set.lyrics_font }, app.set.lyrics_weight);
+}
+
+fn screen(app: &mut App, ui: &mut Ui, w: f32, h: f32) -> Vec<Rect> {
+    looks(app, ui);
     if app.need_login && !app.demo {
         login(app, ui, w, h);
         return caption(app, ui, w, 32.0);
@@ -28,10 +57,6 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> Vec<Rect> {
     if ui.i.pressed {
         app.shut = None;
     }
-    ui.fresh = !app.set.classic;
-    ui.g.soft_look = ui.fresh;
-    ui.g.set_blur(app.set.blur);
-    ui.g.set_fonts(&app.set.font, if app.set.lyrics_font.is_empty() { &app.set.font } else { &app.set.lyrics_font }, app.set.lyrics_weight);
     if app.mini {
         let hot = mini(app, ui, w, h);
         toast(app, ui, w, h);
@@ -151,11 +176,22 @@ fn banner(app: &mut App, ui: &mut Ui, r: Rect) {
     ui.g.round(r, 8.0, RUST.mix(BLACK, 0.72));
     let (text, go) = match step {
         Step::Out => (format!("Rustify {v} is out"), Some(("Update", Act::Update))),
+        Step::Getting if app.restart_soon => (format!("Getting Rustify {v}. It restarts by itself in a moment."), None),
         Step::Getting => (format!("Getting Rustify {v}. The music keeps playing."), None),
         Step::Ready => (format!("Rustify {v} is installed. It starts with the next restart."), Some(("Restart now", Act::Restart))),
         Step::Failed => ("The update didn't arrive. Check your connection.".into(), Some(("Try again", Act::Update))),
     };
     let mut right = r.right() - 12.0;
+    if step == Step::Getting {
+        let got = crate::update::GOT.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
+        let got = ui.ease(id("news got"), got, 8.0);
+        ui.g.arc(right - 14.0, r.cy(), 9.0, 0.0, std::f32::consts::TAU, 2.5, WHITE.a(0.18));
+        if got > 0.01 {
+            ui.g.arc(right - 14.0, r.cy(), 9.0, 0.0, std::f32::consts::TAU * got, 2.5, RUST);
+        }
+        ui.wake_in(1.0 / 20.0); // the download doesn't call
+        right -= 32.0;
+    }
     if step == Step::Out {
         if ui.icon_btn(id("news x"), "close", right - 12.0, r.cy(), 12.0, SUB, "Not now").click {
             app.acts.push(Act::Later);

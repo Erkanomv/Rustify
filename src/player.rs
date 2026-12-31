@@ -37,6 +37,8 @@ pub enum Do {
     Tune(Tune),
     /// Drop the key and the pairing.
     Forget,
+    /// End Soloist for good.
+    End,
 }
 
 /// What Soloist only reads when it starts.
@@ -180,7 +182,7 @@ impl Rules {
                 vec![cmd("play")]
             }
             Do::Seek(ms) => vec![json!({"type": "command", "command": "seek", "position_ms": ms})],
-            Do::Forget | Do::Tune(_) | Do::Leave => vec![],
+            Do::Forget | Do::End | Do::Tune(_) | Do::Leave => vec![],
             Do::Volume(v) => vec![json!({"type": "command", "command": "set_volume", "volume": (v.clamp(0.0, 1.0) * 100.0).round() as u32})],
         }
     }
@@ -542,6 +544,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Do>, begin: Arc<Notify>, say: impl 
                         Some(Do::Volume(v)) => volume = v,
                         Some(Do::Tune(n)) => tune = n,
                         Some(Do::Forget) => forget(),
+                        Some(Do::End) => return say(Ev::Silent),
                         Some(Do::Play(uri, ms)) => say(Ev::Paused(uri, ms)),
                         _ => {}
                     }
@@ -578,6 +581,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Do>, begin: Arc<Notify>, say: impl 
                     Some(Do::Volume(v)) => volume = v,
                         Some(Do::Tune(n)) => tune = n,
                     Some(Do::Forget) => { forget(); break }
+                    Some(Do::End) => return say(Ev::Silent),
                     Some(Do::Play(uri, ms)) => say(Ev::Paused(uri, ms)),
                     _ => {}
                 }
@@ -633,6 +637,11 @@ async fn session(rx: &mut mpsc::UnboundedReceiver<Do>, say: &impl Fn(Ev), volume
                         *tune = n;
                         child.kill().await?;
                         return Err("restarting".into());
+                    }
+                    Do::End => {
+                        child.kill().await?;
+                        say(Ev::Silent);
+                        return Ok(());
                     }
                     Do::Forget => {
                         child.kill().await?;
@@ -877,5 +886,8 @@ mod tests {
         p.send(Do::Forget);
         until("forgot the key", 5, &|e| matches!(e, Ev::Player(Status::NeedKey)));
         assert!(!home().join("data").exists());
+        // an update takes over: Soloist ends and the new copy may start it
+        p.send(Do::End);
+        until("it ends for good", 3, &|e| matches!(e, Ev::Silent));
     }
 }

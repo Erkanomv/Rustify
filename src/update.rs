@@ -2,6 +2,7 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -9,6 +10,9 @@ type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// Written by the release build, like the answer of GitHub's API. The API itself only answers 60 times an hour per connection.
 const LATEST: &str = "https://github.com/Erkanomv/Rustify/releases/latest/download/latest.json";
 const FROM: &str = "https://github.com/Erkanomv/Rustify/releases/download/";
+
+/// How much of the download is here, in thousandths.
+pub static GOT: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct News {
@@ -25,6 +29,13 @@ pub enum Step {
     /// It's in place and runs from the next start on.
     Ready,
     Failed,
+}
+
+impl News {
+    /// For the demo and for pictures.
+    pub fn made_up(version: &str) -> News {
+        News { version: version.into(), ..Default::default() }
+    }
 }
 
 fn number(v: &str) -> Option<[u32; 3]> {
@@ -53,7 +64,14 @@ pub async fn look(http: &reqwest::Client, have: &str) -> Res<Option<News>> {
 
 /// Downloads it, makes sure it is what GitHub lists, and puts it where the running program is.
 pub async fn install(http: &reqwest::Client, n: &News) -> Res<()> {
-    let b = http.get(&n.url).timeout(Duration::from_secs(600)).send().await?.error_for_status()?.bytes().await?;
+    GOT.store(0, Relaxed);
+    let mut r = http.get(&n.url).timeout(Duration::from_secs(600)).send().await?.error_for_status()?;
+    let all = r.content_length().unwrap_or(14 << 20).max(1);
+    let mut b = Vec::new();
+    while let Some(c) = r.chunk().await? {
+        b.extend_from_slice(&c);
+        GOT.store((b.len() as u64 * 1000 / all).min(1000) as u32, Relaxed);
+    }
     let exe = std::env::current_exe()?;
     let sha = n.sha.clone();
     tokio::task::spawn_blocking(move || put(&exe, &b, &sha)).await?

@@ -16,7 +16,7 @@ use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_UNICODETEXT;
-use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -46,6 +46,18 @@ struct State {
     before_full: Option<(WINDOW_STYLE, RECT)>,
     /// The big window's place, and whether it was maximised.
     before_mini: Option<(RECT, bool)>,
+    /// Held as long as this is the only copy.
+    lock: HANDLE,
+    over: Option<Over>,
+    /// Since when this copy has been on screen over the one before the update.
+    arrived: Option<Instant>,
+}
+
+/// The new version is being started.
+struct Over {
+    since: Instant,
+    /// Set by the new copy when it's on screen.
+    there: Option<HANDLE>,
 }
 
 thread_local!(static S: RefCell<Option<State>> = const { RefCell::new(None) });
@@ -109,6 +121,9 @@ impl State {
 
     /// Typing goes to the focused box; without one, Spotify's shortcuts apply.
     fn keys(&mut self) {
+        if self.app.veil.is_some() {
+            return;
+        }
         let (app, i) = (&mut self.app, &mut self.ui.i);
         if app.field.focus {
             if app.field.edit(i, paste, copy) {
@@ -206,6 +221,7 @@ pub fn shot(args: &[String]) -> Result<()> {
     let view = opt("--view", "playlist");
     let scroll: f32 = opt("--scroll", "0").parse().unwrap_or(0.0);
     let beside: f32 = opt("--beside", "0").parse().unwrap_or(0.0);
+    let mut veil_at = None;
     for n in 0..opt("--frames", "70").parse().unwrap_or(70) {
         std::thread::sleep(Duration::from_millis(if real { 200 } else { 4 })); // real pages come over the network
         match n {
@@ -256,6 +272,11 @@ pub fn shot(args: &[String]) -> Result<()> {
                         }
                     }
                     "jam" => acts.push(Act::Jam(opt("--start", "yes") == "yes")),
+                    "veil" => {
+                        acts.push(u("playlist:demo0"));
+                        let f = [Fold::Closing, Fold::Waiting, Fold::Done, Fold::Opening][opt("--part", "0").parse::<usize>().unwrap_or(0)];
+                        veil_at = Some((f, opt("--ms", "200").parse().unwrap_or(200)));
+                    }
                     "banner" => {
                         acts.push(u("playlist:demo0"));
                         let mut n = crate::update::News::default();
@@ -321,6 +342,9 @@ pub fn shot(args: &[String]) -> Result<()> {
                 }
             }
         }
+        if let Some((fold, ms)) = veil_at {
+            st.app.veil = Some(Veil { since: Instant::now() - Duration::from_millis(ms), ..Veil::new(fold, env!("CARGO_PKG_VERSION")) });
+        }
         st.ui.more = false;
         st.frame()?;
     }
@@ -352,6 +376,9 @@ fn state(g: Gfx, demo: bool, wake: impl Fn() + Send + Sync + Clone + 'static) ->
         title: String::new(),
         before_full: None,
         before_mini: None,
+        lock: HANDLE::default(),
+        over: None,
+        arrived: None,
     }
 }
 
@@ -424,12 +451,30 @@ pub fn run(demo: bool, away: bool, again: bool) -> Result<()> {
         GetClientRect(hwnd, &mut r)?;
         st.ui.g.attach(hwnd, r.right as u32, r.bottom as u32)?;
         st.smtc = smtc::Controls::new(hwnd, wake).map_err(|e| crate::backend::note(&format!("media controls: {e}"))).ok();
+        st.lock = lock.0;
+        let go_on = std::mem::take(&mut st.app.set.go_on);
+        if go_on {
+            st.app.changed();
+        }
+        if again {
+            // the copy before the update still shows this very picture
+            st.app.veil = Some(Veil::new(Fold::Arrived, env!("CARGO_PKG_VERSION")));
+            st.app.soon = go_on;
+            st.arrived = Some(Instant::now());
+            animated(hwnd, false);
+        }
         st.frame()?; // the first picture exists before the window appears
         S.with(|s| *s.borrow_mut() = Some(st));
         if away {
             let _ = SetWindowPos(hwnd, None, -6000, 0, 1370, 835, SWP_NOZORDER | SWP_NOACTIVATE);
         }
         let _ = ShowWindow(hwnd, if away { SW_SHOWNOACTIVATE } else if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
+        with(|s| {
+            if let Some(v) = &mut s.app.veil {
+                v.since = Instant::now();
+                s.arrived = Some(v.since);
+            }
+        });
 
         let mut msg = MSG::default();
         loop {
@@ -443,7 +488,7 @@ pub fn run(demo: bool, away: bool, again: bool) -> Result<()> {
                 DispatchMessageW(&msg);
             }
             let asleep = asleep(hwnd);
-            let wait = with(|s| if (s.due > 0 || s.ui.more) && !asleep { 0.0 } else if asleep { if s.app.p.playing { 5.0 } else { f32::MAX } } else { s.ui.wake - s.last.elapsed().as_secs_f32() }).unwrap_or(0.0);
+            let wait = with(|s| if (s.due > 0 || s.ui.more) && !asleep { 0.0 } else if s.over.is_some() { 0.05 } else if asleep { if s.app.p.playing { 5.0 } else { f32::MAX } } else { s.ui.wake - s.last.elapsed().as_secs_f32() }).unwrap_or(0.0);
             if wait > 0.001 {
                 let ms = if wait > 1e6 { INFINITE } else { (wait * 1000.0).ceil() as u32 };
                 if MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) != WAIT_TIMEOUT {
@@ -458,6 +503,8 @@ pub fn run(demo: bool, away: bool, again: bool) -> Result<()> {
 /// Draws one frame, then does what it asked of the window.
 unsafe fn tick(hwnd: HWND) -> Result<()> {
     unsafe {
+        leaving(hwnd);
+        arriving(hwnd);
         let asleep = asleep(hwnd);
         let zoomed = IsZoomed(hwnd).as_bool();
         let Some((acts, cursor, title)) = with(|s| -> Result<_> {
@@ -535,14 +582,7 @@ unsafe fn tick(hwnd: HWND) -> Result<()> {
                 }
                 Act::Full => full(hwnd),
                 Act::Mini => mini(hwnd),
-                Act::Restart => {
-                    if let Ok(exe) = std::env::current_exe()
-                        && std::process::Command::new(exe).arg("--restart").spawn().is_ok()
-                    {
-                        with(|s| s.app.quitting = true);
-                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
-                }
+                Act::HandOver => hand_over(hwnd),
                 Act::Web(url) => {
                     let url: Vec<u16> = url.encode_utf16().chain([0]).collect();
                     ShellExecuteW(None, w!("open"), PCWSTR(url.as_ptr()), None, None, SW_SHOWNORMAL);
@@ -694,6 +734,100 @@ unsafe fn tray_menu(hwnd: HWND) {
         with(|s| s.app.acts.push(act));
         let _ = PostMessageW(Some(hwnd), WAKE, WPARAM(0), LPARAM(0));
     }
+}
+
+/// Writes the window's place and everything else that is to be there next time.
+unsafe fn remember(hwnd: HWND) {
+    unsafe {
+        let mut pl = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let _ = GetWindowPlacement(hwnd, &mut pl);
+        let mut r = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut r);
+        if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            r = pl.rcNormalPosition;
+        }
+        let zoomed = IsZoomed(hwnd).as_bool();
+        with(|s| {
+            if !s.app.full {
+                s.app.set.window = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
+                s.app.set.maximized = zoomed;
+            }
+            if !s.app.demo {
+                s.app.gather();
+                save("settings.json", &s.app.set); // straight to disk: the program ends right after this
+                save("tints.json", &s.app.tints);
+                save("stats.json", &s.app.stats);
+            }
+        });
+    }
+}
+
+// ---------- an update takes over ----------
+
+const TAKEN: PCWSTR = w!("Rustify.TakenOver");
+
+/// The curtain is closed. Everything is saved and Soloist ends, then the new version starts and finds both.
+unsafe fn hand_over(hwnd: HWND) {
+    unsafe {
+        with(|s| s.app.set.go_on = s.app.p.playing);
+        remember(hwnd);
+        with(|s| {
+            s.app.handed = true;
+            s.app.p.playing = false;
+            s.app.send(Cmd::End);
+            s.over = Some(Over { since: Instant::now(), there: None });
+        });
+    }
+}
+
+/// The old copy: starts the new one once Soloist is gone, and leaves when that one is on screen.
+unsafe fn leaving(hwnd: HWND) {
+    unsafe {
+        let quit = with(|s| {
+            let Some(o) = &mut s.over else { return false };
+            let secs = o.since.elapsed().as_secs_f32();
+            let Some(there) = o.there else {
+                if s.app.silent || secs > 1.5 {
+                    o.there = Some(CreateEventW(None, true, false, TAKEN).unwrap_or_default());
+                    o.since = Instant::now();
+                    let _ = CloseHandle(std::mem::take(&mut s.lock)); // only one copy may hold it
+                    let args = std::env::args().skip(1).filter(|a| a != "--restart" && a != "--update").chain(["--restart".to_owned()]);
+                    if let Err(e) = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn()) {
+                        crate::backend::note(&format!("starting the new version: {e}"));
+                        return true;
+                    }
+                }
+                return false;
+            };
+            // shortcut: a new version that never shows up isn't taken back; Rustify.old still lies beside it then
+            secs > 20.0 || !there.is_invalid() && WaitForSingleObject(there, 0) == WAIT_OBJECT_0
+        });
+        if quit == Some(true) {
+            with(|s| s.over = None);
+            animated(hwnd, false);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            PostQuitMessage(0);
+        }
+    }
+}
+
+/// The new copy: once its picture has been on screen for a few refreshes, the old one may go.
+unsafe fn arriving(hwnd: HWND) {
+    unsafe {
+        if with(|s| s.arrived.take_if(|t| t.elapsed().as_millis() > 120).is_some()) == Some(true) {
+            if let Ok(e) = OpenEventW(EVENT_MODIFY_STATE, false, TAKEN) {
+                let _ = SetEvent(e);
+                let _ = CloseHandle(e);
+            }
+            animated(hwnd, true);
+        }
+    }
+}
+
+/// Windows' own way of letting windows grow in and fade out.
+unsafe fn animated(hwnd: HWND, on: bool) {
+    let off = !on as i32;
+    let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as _, 4) };
 }
 
 fn xy(l: LPARAM) -> (i32, i32) {
@@ -945,32 +1079,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             }
             // Explorer restarted and forgot its icons
             _ if m == *TASKBAR && !IsWindowVisible(hwnd).as_bool() => drop(tray(hwnd, true)),
+            // everything was saved when the curtain closed, and the new copy may have changed it since
+            WM_CLOSE | WM_ENDSESSION if with(|s| s.app.handed) == Some(true) => {
+                PostQuitMessage(0);
+                return done;
+            }
             WM_CLOSE | WM_ENDSESSION => {
                 tray(hwnd, false);
                 if with(|s| s.app.mini) == Some(true) {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                     mini(hwnd); // the big window's place is the one to remember
                 }
-                let mut pl = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-                let _ = GetWindowPlacement(hwnd, &mut pl);
-                let mut r = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut r);
-                if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-                    r = pl.rcNormalPosition;
-                }
-                let zoomed = IsZoomed(hwnd).as_bool();
-                with(|s| {
-                    if !s.app.full {
-                        s.app.set.window = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
-                        s.app.set.maximized = zoomed;
-                    }
-                    if !s.app.demo {
-                        s.app.gather();
-                        save("settings.json", &s.app.set); // straight to disk: the program ends right after this
-                        save("tints.json", &s.app.tints);
-                        save("stats.json", &s.app.stats);
-                    }
-                });
+                remember(hwnd);
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 PostQuitMessage(0);
                 return done;
@@ -1059,6 +1179,41 @@ mod tests {
             assert!(quit, "quitting really quits");
             drop(S.with(|s| s.take()));
         }
+    }
+
+    /// Both halves of an update, one after the other: closing once Update was clicked, and opening in the new copy.
+    #[test]
+    fn the_curtain_closes_hands_over_once_and_opens() {
+        let mut st = state(Gfx::new().unwrap(), true, || {});
+        st.ui.g.attach_offscreen(1000, 700).unwrap();
+        st.app.news = Some((crate::update::News::made_up("9.9.9"), crate::update::Step::Out));
+        st.frame().unwrap();
+        st.app.acts.push(Act::Update);
+        let t = Instant::now();
+        let mut handed = 0;
+        while t.elapsed().as_secs_f32() < 4.0 && handed == 0 {
+            st.frame().unwrap();
+            handed += st.app.win.drain(..).filter(|a| matches!(a, Act::HandOver)).count();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((handed, st.app.veil.as_ref().map(|v| (v.fold, v.version.as_str()))), (1, Some((Fold::Waiting, "9.9.9"))));
+        // it stays closed, asks only once, and nothing under it can be clicked
+        let here = st.app.here;
+        for _ in 0..20 {
+            (st.ui.i.x, st.ui.i.y, st.ui.i.inside, st.ui.i.pressed, st.ui.i.released) = (60.0, 200.0, true, true, true);
+            st.ui.i.keys.push(Key::Space);
+            st.frame().unwrap();
+        }
+        assert!(st.app.win.is_empty() && st.app.here == here);
+
+        st.app.veil = Some(Veil::new(Fold::Arrived, "9.9.9"));
+        let t = Instant::now();
+        while st.app.veil.is_some() {
+            st.frame().unwrap();
+            assert!(t.elapsed().as_secs() < 4);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(t.elapsed().as_secs_f32() > 2.0 && st.app.win.is_empty());
     }
 
     #[test]

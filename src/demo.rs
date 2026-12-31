@@ -152,6 +152,9 @@ pub fn run(rx: std::sync::mpsc::Receiver<Cmd>, ev: Sender<Ev>, wake: impl Fn()) 
     let _ = ev.send(Ev::Ready("Robin".into()));
     let _ = ev.send(Ev::Library(library()));
     let _ = ev.send(Ev::Home(home()));
+    if std::env::args().any(|a| a == "--update") {
+        let _ = ev.send(Ev::Update(crate::update::News::made_up(env!("CARGO_PKG_VERSION")), crate::update::Step::Out)); // this version, as if it were new
+    }
     wake();
     let mut now: Option<(String, Instant, u32, bool)> = None; // song, since when, from where, playing
     let len = |u: &str| track(u.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(0)).ms;
@@ -185,6 +188,16 @@ pub fn run(rx: std::sync::mpsc::Receiver<Cmd>, ev: Sender<Ev>, wake: impl Fn()) 
                 });
                 Ev::Lyrics(t.uri.clone(), crate::words::pauses(lines.collect(), t.ms))
             }
+            Ok(Cmd::Update(n)) => {
+                for i in 0..=20 {
+                    crate::update::GOT.store(i * 50, std::sync::atomic::Ordering::Relaxed);
+                    let _ = ev.send(Ev::Update(n.clone(), crate::update::Step::Getting));
+                    wake();
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                Ev::Update(n, crate::update::Step::Ready)
+            }
+            Ok(Cmd::End) => Ev::Silent,
             Ok(Cmd::Film(u, _)) => Ev::Film(u, crate::film::Film::made_up()),
             Ok(Cmd::Home) => Ev::Home(home()),
             Ok(Cmd::Browse) => {

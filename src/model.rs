@@ -326,6 +326,8 @@ pub struct Settings {
     pub sorts: std::collections::HashMap<String, Sort>,
     /// Where the mini player was last.
     pub mini: Option<[i32; 4]>,
+    /// An update interrupted the music: the new version goes on with it.
+    pub go_on: bool,
 }
 
 impl Default for Settings {
@@ -340,6 +342,7 @@ impl Default for Settings {
             right: 1,
             right_w: 420.0,
             window: None,
+            go_on: false,
             maximized: false,
             recent: vec![],
             searches: vec![],

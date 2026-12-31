@@ -28,6 +28,30 @@ pub enum Route {
     Setup,
 }
 
+/// What happens to the window while an update takes over.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Fold {
+    Closing,
+    /// Closed, until the new copy is there.
+    Waiting,
+    /// This is the new copy, showing what the old one shows.
+    Arrived,
+    Done,
+    Opening,
+}
+
+pub struct Veil {
+    pub fold: Fold,
+    pub since: Instant,
+    pub version: String,
+}
+
+impl Veil {
+    pub fn new(fold: Fold, version: &str) -> Veil {
+        Veil { fold, since: Instant::now(), version: version.into() }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Act {
     Go(Route),
@@ -85,6 +109,8 @@ pub enum Act {
     Tune,
     Update,
     Restart,
+    /// The curtain is closed: start the new version and leave.
+    HandOver,
     /// Close the banner about this version.
     Later,
     /// The equalizer was changed; it's in the settings already.
@@ -360,6 +386,13 @@ pub struct App {
     /// When the music pauses by itself.
     pub sleep: Option<Instant>,
     pub account: Option<Account>,
+    pub veil: Option<Veil>,
+    /// Update was clicked, so it restarts by itself once the new version is there.
+    pub restart_soon: bool,
+    /// The new version has taken over: nothing is saved here any more.
+    pub handed: bool,
+    /// Soloist has ended.
+    pub silent: bool,
     /// Closing really closes, even when the window otherwise only hides.
     pub quitting: bool,
     /// Songs that fit a playlist, none while they're on their way.
@@ -403,7 +436,7 @@ pub struct App {
     /// The next song already plays: don't ask for it again.
     running: bool,
     /// Play was pressed before the player was up: starts as soon as it is.
-    soon: bool,
+    pub soon: bool,
     pub key: Field,
     typed_at: Option<Instant>,
     pub now: i64,
@@ -516,6 +549,10 @@ impl App {
             part: 0,
             sleep: None,
             account: None,
+            veil: None,
+            restart_soon: false,
+            handed: false,
+            silent: false,
             quitting: false,
             ideas: HashMap::new(),
             song_drag: vec![],
@@ -669,6 +706,7 @@ impl App {
                 if step == Step::Out && self.set.auto_update {
                     self.send(Cmd::Update(n.clone()));
                 }
+                self.restart_soon &= step != Step::Failed;
                 self.news = Some((n, step));
             }
             Ev::Added(uri) => {
@@ -878,6 +916,7 @@ impl App {
                 self.send(Cmd::SaveStats(Box::new(self.stats.clone())));
             }
             Ev::Account(a) => self.account = Some(a),
+            Ev::Silent => self.silent = true,
             Ev::Soloist(_) | Ev::Quiet => {} // the backend keeps those
         }
     }
@@ -1124,7 +1163,7 @@ impl App {
 
     /// Settings are written by a worker, so saving can't hold up a frame.
     pub fn store(&mut self) {
-        if self.demo {
+        if self.demo || self.handed {
             return;
         }
         self.gather();
@@ -1447,8 +1486,10 @@ impl App {
             Act::Update => {
                 if let Some((n, _)) = &self.news {
                     self.send(Cmd::Update(n.clone()));
+                    self.restart_soon = true;
                 }
             }
+            Act::Restart => self.restart_soon = true,
             Act::Later => {
                 if let Some((n, _)) = &self.news {
                     self.set.skip = n.version.clone();
@@ -1609,7 +1650,7 @@ impl App {
                 self.dirty_set = true;
                 self.win.push(a);
             }
-            a @ (Act::Full | Act::Mini | Act::Quit | Act::Shut | Act::Restart | Act::Minimize | Act::Maximize | Act::Copy(_) | Act::Web(_)) => self.win.push(a),
+            a @ (Act::Full | Act::Mini | Act::Quit | Act::Shut | Act::HandOver | Act::Minimize | Act::Maximize | Act::Copy(_) | Act::Web(_)) => self.win.push(a),
         }
     }
 

@@ -829,6 +829,32 @@ impl Gfx {
         }
     }
 
+    /// A line with round ends through all of these.
+    pub fn line(&self, pts: &[(f32, f32)], width: f32, c: Color) {
+        let at = |i: usize| Vector2 { X: pts[i].0, Y: pts[i].1 };
+        let made = || -> Result<_> {
+            unsafe {
+                let g = self.factory.CreatePathGeometry()?;
+                let sink = g.Open()?;
+                sink.BeginFigure(at(0), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLines(&(1..pts.len()).map(at).collect::<Vec<_>>());
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                sink.Close()?;
+                Ok(g)
+            }
+        };
+        if pts.len() > 1 && let Ok(g) = made() {
+            unsafe { self.ctx.DrawGeometry(&g, self.paint(c), width, &self.stroke_style) };
+        }
+    }
+
+    /// Part of a ring, beginning `from` the top, clockwise.
+    pub fn arc(&self, cx: f32, cy: f32, radius: f32, from: f32, long: f32, width: f32, c: Color) {
+        let n = (long.abs() * radius / 2.0).ceil().max(2.0) as usize;
+        let pts: Vec<_> = (0..=n).map(|i| (from + long * i as f32 / n as f32).sin_cos()).map(|(s, k)| (cx + radius * s, cy - radius * k)).collect();
+        self.line(&pts, width, c);
+    }
+
     /// A line with round ends that swings `high` up and down.
     pub fn wave(&self, x0: f32, x1: f32, y: f32, high: f32, phase: f32, width: f32, c: Color) {
         const LONG: f32 = 22.0;

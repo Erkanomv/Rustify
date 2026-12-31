@@ -100,6 +100,8 @@ pub enum Cmd {
     Added(String),
     /// Download and install this version.
     Update(News),
+    /// Ends Soloist for good: an update takes over.
+    End,
     Eq(sound::Eq),
     Tune(Tune),
     PickFolder,
@@ -117,6 +119,8 @@ pub enum Cmd {
 
 pub enum Ev {
     Sleep,
+    /// Soloist has ended, so another copy can start it.
+    Silent,
     NeedLogin,
     Ready(String),
     Home(Vec<Shelf>),
@@ -468,6 +472,10 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
                     b.say(Ev::Queued(t));
                 }
             })),
+            Cmd::End => {
+                let _ = sound.send(S::Stop(false));
+                b.player.send(Do::End);
+            }
             Cmd::Update(n) => drop(rt.spawn(async move {
                 // the banner may have been up for a while
                 let n = crate::update::look(&b.http, env!("CARGO_PKG_VERSION")).await.ok().flatten().unwrap_or(n);
