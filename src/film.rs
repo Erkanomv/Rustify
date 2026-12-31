@@ -19,13 +19,17 @@ const AREA: f32 = 72.0 * 128.0;
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
-pub fn read(path: &Path) -> Result<Film> {
+/// `blur` as in the settings. A sharper one keeps more points, up to four times as many.
+pub fn read(path: &Path, blur: f32) -> Result<Film> {
+    let more = (4.0 - 6.0 * blur).clamp(1.0, 4.0);
+    let reach = (6.0 * blur * more.sqrt()).round() as i32;
     unsafe {
         MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
         let mut how = None;
-        MFCreateAttributes(&mut how, 1)?;
+        MFCreateAttributes(&mut how, 2)?;
         let how = how.ok_or_else(windows::core::Error::empty)?;
         how.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+        how.SetUINT32(&MF_LOW_LATENCY, 1)?; // or it holds dozens of large frames ready
         let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &how)?;
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
         reader.SetStreamSelection(VIDEO, true)?;
@@ -37,7 +41,7 @@ pub fn read(path: &Path) -> Result<Film> {
         let size = t.GetUINT64(&MF_MT_FRAME_SIZE)?;
         let (sw, sh) = ((size >> 32) as usize, (size & 0xffff_ffff) as usize);
         let upside_down = t.GetUINT32(&MF_MT_DEFAULT_STRIDE).is_ok_and(|s| (s as i32) < 0);
-        let k = (AREA / (sw.max(1) * sh.max(1)) as f32).sqrt().min(1.0);
+        let k = (AREA * more / (sw.max(1) * sh.max(1)) as f32).sqrt().min(1.0);
         let (w, h) = (((sw as f32 * k) as usize).max(1), ((sh as f32 * k) as usize).max(1));
         let mut film = Film { w, h, frames: vec![] };
         while film.frames.len() < MOST {
@@ -54,7 +58,7 @@ pub fn read(path: &Path) -> Result<Film> {
             let (mut p, mut len) = (std::ptr::null_mut(), 0);
             b.Lock(&mut p, None, Some(&mut len))?;
             if len as usize >= sw * sh * 4 {
-                film.frames.push(soften(&shrink(std::slice::from_raw_parts(p, sw * sh * 4), (sw, sh), (w, h), upside_down), w, h));
+                film.frames.push(soften(&shrink(std::slice::from_raw_parts(p, sw * sh * 4), (sw, sh), (w, h), upside_down), w, h, reach));
             }
             b.Unlock()?;
         }
@@ -83,8 +87,7 @@ fn shrink(from: &[u8], (sw, sh): (usize, usize), (w, h): (usize, usize), upside_
 }
 
 /// Three averages in a row look like a real blur.
-fn soften(p: &[u8], w: usize, h: usize) -> Vec<u8> {
-    const R: i32 = 3;
+fn soften(p: &[u8], w: usize, h: usize, reach: i32) -> Vec<u8> {
     let mut p = p.to_vec();
     for (step, long, lines, next) in [(4, w, h, w * 4), (w * 4, h, w, 4)] {
         let mut row = vec![0i32; long];
@@ -94,10 +97,10 @@ fn soften(p: &[u8], w: usize, h: usize) -> Vec<u8> {
                     let at = |i: usize| l * next + i * step + c;
                     (0..long).for_each(|i| row[i] = p[at(i)] as i32);
                     let edge = |i: i32| row[i.clamp(0, long as i32 - 1) as usize];
-                    let mut sum: i32 = (-R..=R).map(edge).sum();
+                    let mut sum: i32 = (-reach..=reach).map(edge).sum();
                     for i in 0..long {
-                        p[at(i)] = (sum / (2 * R + 1)) as u8;
-                        sum += edge(i as i32 + R + 1) - edge(i as i32 - R);
+                        p[at(i)] = (sum / (2 * reach + 1)) as u8;
+                        sum += edge(i as i32 + reach + 1) - edge(i as i32 - reach);
                     }
                 }
             }
@@ -143,11 +146,26 @@ mod tests {
         let small = shrink(&from, (40, 40), (10, 10), false);
         assert_eq!((small.len(), &small[40..44], &small[76..80]), (400, &[255, 255, 255, 255][..], &[0, 0, 0, 255][..]));
         assert_eq!(shrink(&from, (40, 40), (10, 10), true)[..4], [255, 255, 255, 255]);
-        let soft = soften(&small, 10, 10);
+        let soft = soften(&small, 10, 10, 2);
         let row: Vec<u8> = (0..10).map(|x| soft[(50 + x) * 4]).collect();
         assert!(row.windows(2).all(|p| p[0] >= p[1]) && row[4] < 255 && row[5] > 0, "{row:?}");
         let f = Film { w: 1, h: 1, frames: vec![vec![0, 0, 0, 255], vec![200, 0, 0, 255]] };
         let b = |t: f32| f.at(t / PER_SECOND)[0];
         assert_eq!((b(0.0), b(0.5), b(1.0), b(1.5), b(2.0)), (0, 100, 200, 100, 0));
+    }
+
+    /// Reads the loops saved on this PC one after the other. The memory it takes is watched from outside.
+    #[test]
+    #[ignore]
+    fn saved_loops() {
+        let mut all: Vec<_> = std::fs::read_dir("app/data/img").unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "mp4")).collect();
+        all.sort();
+        for p in all.iter().take(6) {
+            let t = std::time::Instant::now();
+            let f = read(p, 0.5).unwrap();
+            println!("{} KB, {} x {}, {} frames in {} ms", p.metadata().unwrap().len() / 1024, f.w, f.h, f.frames.len(), t.elapsed().as_millis());
+            assert!(f.frames.len() > 10 && f.frames.iter().all(|x| x.len() == f.w * f.h * 4));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
     }
 }

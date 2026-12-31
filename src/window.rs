@@ -189,6 +189,7 @@ pub fn shot(args: &[String]) -> Result<()> {
     let real = args.iter().any(|a| a == "--real");
     let mut st = state(g, !real, || {});
     st.app.set.classic = !args.iter().any(|a| a == "--new");
+    st.app.set.blur = opt("--blur", "0.5").parse().unwrap_or(0.5);
     if args.iter().any(|a| a == "--ai") {
         (st.app.set.slop, st.app.ai_page) = (true, true); // as if everything on the page were
     }
@@ -297,6 +298,7 @@ pub fn shot(args: &[String]) -> Result<()> {
                 "click" => (st.ui.i.pressed, st.ui.i.released) = (true, true),
                 _ => {}
             },
+            n if n.to_string() == opt("--fold", "") => st.app.acts.push(Act::LibOpen),
             n if n.to_string() == opt("--next", "") => st.app.acts.push(Act::Next), // to see one song give way to the next
             31 if beside > 0.0 => st.ui.scroll_to(crate::ui::id("now"), beside),
             30 if scroll > 0.0 => {

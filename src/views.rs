@@ -30,6 +30,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> Vec<Rect> {
     }
     ui.fresh = !app.set.classic;
     ui.g.soft_look = ui.fresh;
+    ui.g.set_blur(app.set.blur);
     ui.g.set_fonts(&app.set.font, if app.set.lyrics_font.is_empty() { &app.set.font } else { &app.set.lyrics_font }, app.set.lyrics_weight);
     if app.mini {
         let hot = mini(app, ui, w, h);
@@ -60,11 +61,11 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> Vec<Rect> {
     if lib.w < lib_w {
         // sliding: the open panel keeps its layout and is uncovered bit by bit
         ui.push(lib);
-        library(app, ui, rect(lib.x, lib.y, lib_w, lib.h));
+        library(app, ui, rect(lib.x, lib.y, lib_w, lib.h), 1.0);
         ui.pop();
         ui.g.corners(lib, 8.0, BLACK);
     } else {
-        library(app, ui, lib);
+        library(app, ui, lib, 1.0);
     }
     if lyrics { lyrics_page(app, ui, main) } else { main_view(app, ui, main) }
     if right_w > 0.0 {
@@ -104,14 +105,14 @@ fn widths(app: &mut App, ui: &mut Ui, all: f32) -> (f32, f32, f32, f32) {
     }
     let slide = ui.ease(id("right open"), if app.set.right > 0 { 1.0 } else { 0.0 }, 18.0);
     let unfold = ui.ease(id("lib open"), if app.set.lib_open { 1.0 } else { 0.0 }, 18.0);
-    let mut right_w = if slide > 0.0 { app.set.right_w } else { 0.0 };
     let mut lib_w = if unfold > 0.0 { app.set.lib_w } else { 72.0 };
     let room = |l: f32, r: f32| all - l - GAP - if r > 0.0 { r + GAP } else { 0.0 };
-    if room(lib_w, right_w) < 416.0 && right_w > 0.0 {
-        right_w = (right_w - (416.0 - room(lib_w, right_w))).max(280.0);
-    }
+    // the page gets 520 as long as the right panel keeps 300, and never less than 416
+    let fit = |l: f32| if slide > 0.0 { (room(l, 0.0) - GAP - 520.0).max(300.0).min(app.set.right_w) } else { 0.0 };
+    let mut right_w = fit(lib_w);
     if room(lib_w, right_w) < 416.0 {
         lib_w = 72.0;
+        right_w = fit(lib_w);
     }
     if room(lib_w, right_w) < 416.0 {
         right_w = 0.0;
@@ -421,7 +422,8 @@ fn top_bar(app: &mut App, ui: &mut Ui, w: f32) -> Vec<Rect> {
 
 /// The box at the top to search everything with.
 fn search_box(app: &mut App, ui: &mut Ui, s: Rect) {
-    // the new look has Browse on the left, so its field is only for typing
+    // the new look has Browse on the left, and only while that's folded in the field
+    let fold = ui.fresh && app.panels.0 < 100.0 && s.w > 180.0;
     let (cy, sw, small) = (s.cy(), if ui.fresh { 0.0 } else { s.w }, ui.fresh);
     let (is, ts, tx) = if small { (16.0, 14.0, s.x + 40.0) } else { (24.0, 16.0, s.x + 48.0) };
     let h = ui.hit(id("search"), s);
@@ -445,10 +447,17 @@ fn search_box(app: &mut App, ui: &mut Ui, s: Rect) {
             app.acts.push(Act::Go(Route::Browse));
         }
     }
-    let edge = if small { s.right() - 14.0 } else { browse.x - 20.0 } - if app.field.text.is_empty() { 0.0 } else if small { 22.0 } else { 34.0 };
+    if fold {
+        let on = *app.route() == Route::Browse;
+        if ui.icon_btn(id("browse"), "browse", s.right() - 22.0, cy, 17.0, if on { RUST } else { SUB }, "Browse").click {
+            app.acts.push(Act::Go(Route::Browse));
+        }
+    }
+    let end = s.right() - if fold { 28.0 } else { 0.0 };
+    let edge = if small { end - 14.0 } else { browse.x - 20.0 } - if app.field.text.is_empty() { 0.0 } else if small { 22.0 } else { 34.0 };
     if app.field.text.is_empty() {
         ui.g.text(if small { "Search" } else { "Songs, artists, albums, playlists" }, ts, W::Regular, tx, cy, edge - tx, if app.field.focus { Color(0x7c7c7c, 1.0) } else { SUB });
-    } else if ui.icon_btn(id("clear"), "close", if small { s.right() - 20.0 } else { browse.x - 36.0 }, cy, if small { 13.0 } else { 20.0 }, SUB, "Clear search field").click {
+    } else if ui.icon_btn(id("clear"), "close", if small { end - 20.0 } else { browse.x - 36.0 }, cy, if small { 13.0 } else { 20.0 }, SUB, "Clear search field").click {
         app.field.set("");
         app.field.focus = true;
         app.drop_open = true;
@@ -855,7 +864,7 @@ fn cover_of(ui: &mut Ui, l: &List, r: Rect) {
     if l.kind == Kind::Liked { liked_cover(ui, r, q) } else if l.uri == LOCAL { local_cover(ui, r, q) } else { ui.pic(&l.cover, r, q, 1.0) }
 }
 
-fn library(app: &mut App, ui: &mut Ui, r: Rect) {
+fn library(app: &mut App, ui: &mut Ui, r: Rect, wide: f32) {
     if !ui.fresh {
         ui.g.round(r, 8.0, BASE);
     }
@@ -869,7 +878,9 @@ fn library(app: &mut App, ui: &mut Ui, r: Rect) {
         _ => String::new(),
     };
     // icons and covers stand in one column, 36 from the edge, whether it's open or folded
-    let head = 154.0;
+    // folded, the new look only keeps the icon that opens it
+    let head = if ui.fresh { 60.0 + 94.0 * wide } else { 154.0 };
+    let mid = wide < 1.0 && open && ui.fresh;
     let list = rect(r.x, r.y + head, r.w, r.h - head);
     if open {
         let cy = r.y + 34.0;
@@ -877,6 +888,10 @@ fn library(app: &mut App, ui: &mut Ui, r: Rect) {
         let h = ui.button(id("lib fold"), title);
         let t = ui.ease(id("lib fold"), h.over as u8 as f32, 22.0);
         ui.g.icon("library", Rect::centered(r.x + 36.0, cy, 24.0, 24.0), SUB.mix(WHITE, t));
+        if mid {
+            ui.push(rect(r.x, r.y, r.w, head));
+            ui.g.fade(rect(r.x, r.y, r.w, head), wide);
+        }
         ui.g.text("Your Library", 16.0, W::Bold, r.x + 60.0, cy, 140.0, WHITE);
         if h.over {
             ui.tip(id("lib fold"), "Collapse Your Library", title);
@@ -927,14 +942,18 @@ fn library(app: &mut App, ui: &mut Ui, r: Rect) {
         if h.click && app.shut != Some(id("lib sort")) {
             app.sort_menu = Some((b.right(), b.bottom() + 4.0, true));
         }
+        if mid {
+            ui.g.unfade();
+            ui.pop();
+        }
     } else {
         if ui.icon_btn(id("lib open"), "library", r.cx(), r.y + 34.0, 24.0, SUB, "Open Your Library").click {
             app.acts.push(Act::LibOpen);
         }
-        if ui.icon_btn(id("lib new"), "plus", r.cx(), r.y + 81.6, 16.0, SUB, "New playlist").click {
+        if !ui.fresh && ui.icon_btn(id("lib new"), "plus", r.cx(), r.y + 81.6, 16.0, SUB, "New playlist").click {
             app.acts.push(Act::Open(Sheet::New(vec![])));
         }
-        if ui.icon_btn(id("lib find"), "search", r.cx(), r.y + 125.0, 16.0, SUB, "Search in Your Library").click {
+        if !ui.fresh && ui.icon_btn(id("lib find"), "search", r.cx(), r.y + 125.0, 16.0, SUB, "Search in Your Library").click {
             app.acts.push(Act::LibOpen);
             app.lib_find.focus = true;
         }
@@ -1335,6 +1354,9 @@ fn list_cover(app: &mut App, ui: &mut Ui, l: &List, c: Rect) {
 }
 
 fn list_label(app: &App, l: &List) -> String {
+    if l.uri == LIKED {
+        return "Playlist".into();
+    }
     match app.lib.items.iter().find(|i| l.mine && i.uri == l.uri) {
         Some(i) if i.public => "Public Playlist".into(),
         Some(_) => "Private Playlist".into(),
@@ -1457,7 +1479,7 @@ fn list_page(app: &mut App, ui: &mut Ui, r: Rect, l: &List) {
 
     let row = rect(r.x + p, 0.0, r.w - 2.0 * p, 56.0);
     let list = l.kind != Kind::Album;
-    let cols = Cols::new(row, list, list && r.w >= if app.set.counts { 960.0 } else { 860.0 }, if list { app.set.counts && r.w >= 640.0 } else { true });
+    let cols = Cols::new(row, list && r.w >= 560.0, list && r.w >= if app.set.counts { 960.0 } else { 860.0 }, if list { app.set.counts && r.w >= 640.0 } else { true });
     let first = ((off - rows_at) / 56.0).floor().max(0.0) as usize;
     let count = (r.h / 56.0) as usize + 3;
     let ctx = Named { name: l.title.clone(), uri: l.uri.clone() };
@@ -1673,10 +1695,13 @@ fn artist_links(app: &mut App, ui: &mut Ui, key: u64, t: &Track, size: f32, x: f
     let mut x = x;
     for (i, a) in t.artists.iter().enumerate() {
         if i > 0 {
+            if end - x < 34.0 {
+                if end - x > 6.0 {
+                    ui.g.text("…", size, W::Regular, x, cy, 20.0, c);
+                }
+                return;
+            }
             x += ui.g.text(", ", size, W::Regular, x, cy, 20.0, c);
-        }
-        if x >= end - 8.0 {
-            return;
         }
         let (h, w) = ui.link(id((key, i)), &a.name, size, W::Regular, x, cy, end - x, c);
         if h.over {
@@ -1746,7 +1771,7 @@ fn track_row(app: &mut App, ui: &mut Ui, r: Rect, cols: &Cols, tracks: &[Arc<Tra
     } else if ctx.uri.contains(":stats") {
         end -= 84.0; // how often it was played stands there
     }
-    if cols.album.is_some() || ctx.uri.contains(":artist:") {
+    if !ctx.uri.contains(":album:") {
         ui.pic(&t.cover, rect(x, cy - 20.0, 40.0, 40.0), 4.0, 1.0);
         x += 52.0;
     }
@@ -2296,8 +2321,10 @@ fn results(app: &mut App, ui: &mut Ui, r: Rect, q: &str) {
     let step = 44.0 + cw + CARD_TEXT + 24.0;
     let row = rect(x, 0.0, w, 56.0);
     let ctx = Named { name: q.into(), uri: format!("search:{q}") };
+    // side by side, or one under the other where song names would have no room
+    let stacked = w < 620.0;
     let content = match app.search_tab {
-        0 => 108.0 + 300.0 + shelves.iter().filter(|s| !s.2.is_empty()).count() as f32 * step + 32.0,
+        0 => 108.0 + if stacked { 594.0 } else { 300.0 } + shelves.iter().filter(|s| !s.2.is_empty()).count() as f32 * step + 32.0,
         1 => 64.0 + 44.0 + f.tracks.len() as f32 * 56.0 + 32.0,
         t => 80.0 + shelves[t as usize - 2].2.len().div_ceil(n) as f32 * (cw + CARD_TEXT + 24.0) + 32.0,
     };
@@ -2311,7 +2338,7 @@ fn results(app: &mut App, ui: &mut Ui, r: Rect, q: &str) {
     match app.search_tab {
         0 => {
             let sy = y + 100.0;
-            let half = (w - 24.0) / 2.0;
+            let half = if stacked { w } else { (w - 24.0) / 2.0 };
             // the artist leads when the search is their name, otherwise the first song does
             let lead = f.artists.iter().find(|a| a.title.to_lowercase() == q).or(if f.tracks.is_empty() { f.artists.first() } else { None }).cloned();
             ui.g.text("Top result", 24.0, W::Bold, x, sy + 14.0, half, WHITE);
@@ -2341,7 +2368,7 @@ fn results(app: &mut App, ui: &mut Ui, r: Rect, q: &str) {
             if hot && ui.i.released {
                 if pb.has(ui.i.x, ui.i.y) { app.acts.push(play) } else if h.click { app.acts.push(act) }
             }
-            let sx = x + half + 24.0;
+            let (sx, sy) = if stacked { (x, sy + 294.0) } else { (x + half + 24.0, sy) };
             if ui.link(id("songs"), "Songs", 24.0, W::Bold, sx, sy + 14.0, half, WHITE).0.click {
                 app.search_tab = 1;
             }
@@ -2354,7 +2381,7 @@ fn results(app: &mut App, ui: &mut Ui, r: Rect, q: &str) {
             }
         }
         1 => {
-            let cols = Cols::new(row, true, false, app.set.counts && r.w >= 640.0);
+            let cols = Cols::new(row, r.w >= 560.0, false, app.set.counts && r.w >= 640.0);
             for i in 0..f.tracks.len() {
                 track_row(app, ui, rect(x, y + 108.0 + i as f32 * 56.0, w, 56.0), &cols, &f.tracks, i, i + 1, &ctx);
             }
@@ -2829,7 +2856,7 @@ fn stats(app: &mut App, ui: &mut Ui, r: Rect, week: Option<i32>) {
             ui.g.text(head, 14.0, W::Regular, b.x + 16.0, b.y + 24.0, cw - 32.0, SUB);
             (b, h.click)
         };
-        let (b, _) = card(ui, 0, "Minutes listened");
+        let (b, _) = card(ui, 0, if cw < 150.0 { "Minutes" } else { "Minutes listened" });
         ui.g.text(&grouped(wk.ms() / 60_000), 56.0, W::Black, b.x + 14.0, b.y + 68.0, cw - 28.0, WHITE);
         let most = wk.days.iter().copied().max().unwrap_or(0).max(1) as f32;
         let (slot, foot) = ((cw - 32.0) / 7.0, b.bottom() - 34.0);
@@ -2849,7 +2876,8 @@ fn stats(app: &mut App, ui: &mut Ui, r: Rect, week: Option<i32>) {
         }
         let (b, click) = card(ui, 1, "Top artist");
         if let Some((a, _)) = artists.first() {
-            ui.g.text(&a.name, 22.0, W::Bold, b.x + 16.0, b.y + 52.0, cw - 32.0, WHITE);
+            let s = if ui.g.width(&a.name, 22.0, W::Bold) > cw - 32.0 { 16.0 } else { 22.0 };
+            ui.g.text(&a.name, s, W::Bold, b.x + 16.0, b.y + 52.0, cw - 32.0, WHITE);
             let c = rect(b.cx() - side / 2.0, b.y + 76.0, side, side);
             artist_pic(app, ui, a, c);
             if click && !a.uri.is_empty() {
@@ -2858,7 +2886,8 @@ fn stats(app: &mut App, ui: &mut Ui, r: Rect, week: Option<i32>) {
         }
         let (b, click) = card(ui, 2, "Top song");
         if let Some(s) = songs.first() {
-            ui.g.text(&s.track.title, 22.0, W::Bold, b.x + 16.0, b.y + 52.0, cw - 32.0, WHITE);
+            let z = if ui.g.width(&s.track.title, 22.0, W::Bold) > cw - 32.0 { 16.0 } else { 22.0 };
+            ui.g.text(&s.track.title, z, W::Bold, b.x + 16.0, b.y + 52.0, cw - 32.0, WHITE);
             ui.pic(&s.track.cover, rect(b.cx() - side / 2.0, b.y + 76.0, side, side), 4.0, 1.0);
             if click && !s.track.album.uri.is_empty() {
                 app.acts.push(Act::Go(Route::Page(s.track.album.uri.clone())));
@@ -3122,16 +3151,17 @@ fn wake_for_line(app: &App, ui: &mut Ui, l: &[Line]) {
 /// The last song's stays until the next one's is ready, so nothing flashes in between.
 fn behind(app: &mut App, ui: &mut Ui, r: Rect, t: &Arc<Track>, moves: bool) {
     let blur = app.set.lyrics_blur;
+    let px = if app.set.blur < 0.3 { 640 } else { 160 };
     let run = moves && app.p.playing && blur;
     let drift = ui.turning(id("drift"), 60.0, 0.17, run);
-    let to = Ground { pic: if blur && !t.cover.is_empty() { pic_key(&t.cover, 160) } else { String::new() }, flat: tone(app, &t.cover, Kind::Playlist).mix(BLACK, 0.45) };
+    let to = Ground { pic: if blur && !t.cover.is_empty() { pic_key(&t.cover, px) } else { String::new() }, flat: tone(app, &t.cover, Kind::Playlist).mix(BLACK, 0.45) };
     let mut ready = true;
     if !to.pic.is_empty() && !ui.g.has_soft(&to.pic) {
         ready = false;
         if ui.g.has_pic(&to.pic) {
             ui.more = true;
         } else {
-            ui.want.push((t.cover.clone(), 160));
+            ui.want.push((t.cover.clone(), px));
         }
     }
     let mut f = ui.ease(id("ground"), 1.0, 4.5);
@@ -3183,9 +3213,12 @@ fn behind(app: &mut App, ui: &mut Ui, r: Rect, t: &Arc<Track>, moves: bool) {
 fn reel(app: &mut App, ui: &mut Ui, r: Rect, t: &Arc<Track>, on: bool, run: bool) -> f32 {
     if on && app.film.asked != t.uri {
         app.film.asked = t.uri.clone();
-        app.send(crate::backend::Cmd::Film(t.uri.clone()));
+        app.send(crate::backend::Cmd::Film(t.uri.clone(), app.set.blur));
     }
     let mine = on && app.film.now.as_ref().is_some_and(|n| n.0 == t.uri);
+    if mine && app.film.next.as_ref().is_some_and(|n| n.0 == t.uri) {
+        app.film.now = app.film.next.take(); // the same one, blurred differently
+    }
     let a = ui.ease(id("reel"), mine as u8 as f32, 4.5);
     if a <= 0.0 && !mine {
         app.film.now = app.film.next.take().filter(|n| n.0 == t.uri);
@@ -3517,12 +3550,14 @@ fn bar(app: &mut App, ui: &mut Ui, r: Rect) {
             ui.g.circle(r.w - x, cy + 14.0, 2.0, RUST);
         }
     };
-    btn(app, ui, "mic", 325.5, on_ly, "Lyrics", if on_ly { Act::Back } else { Act::Go(Route::Lyrics) });
-    btn(app, ui, "queue", 293.0, app.set.right == 2, "Queue", Act::Right(2));
+    // in a small window the volume is only its icon, or this would reach into the buttons in the middle
+    let near = if r.w < 960.0 { 139.5 } else { 0.0 };
+    btn(app, ui, "mic", 325.5 - near, on_ly, "Lyrics", if on_ly { Act::Back } else { Act::Go(Route::Lyrics) });
+    btn(app, ui, "queue", 293.0 - near, app.set.right == 2, "Queue", Act::Right(2));
     btn(app, ui, "panel", 88.5, app.set.right == 1, "Now playing view", Act::Right(1));
     btn(app, ui, "mini", 56.0, false, "Open the mini player", Act::Mini);
     btn(app, ui, "full", 23.5, app.full, if app.full { "Exit full screen" } else { "Enter full screen" }, Act::Full);
-    volume(app, ui, rect(r.w - 244.5, cy - 2.0, 93.0, 4.0), r);
+    if near > 0.0 { mute(app, ui, r.w - 121.0, cy) } else { volume(app, ui, rect(r.w - 244.5, cy - 2.0, 93.0, 4.0), r) }
 }
 
 fn vol_icon(app: &App) -> &'static str {
@@ -3531,11 +3566,20 @@ fn vol_icon(app: &App) -> &'static str {
 }
 
 /// The volume with its button in front. The wheel works anywhere near it, as high as `bar`.
-fn volume(app: &mut App, ui: &mut Ui, r: Rect, bar: Rect) {
+/// The speaker: a click mutes, the wheel turns it up and down.
+fn mute(app: &mut App, ui: &mut Ui, x: f32, cy: f32) {
     let v = app.set.volume;
-    if ui.icon_btn(id("mute"), vol_icon(app), r.x - 17.0, r.cy(), 16.0, SUB, if v <= 0.0 { "Unmute" } else { "Mute" }).click {
+    if ui.icon_btn(id("mute"), vol_icon(app), x, cy, 16.0, SUB, if v <= 0.0 { "Unmute" } else { "Mute" }).click {
         app.acts.push(Act::Mute);
     }
+    if ui.over(Rect::centered(x, cy, 32.0, 40.0)) && ui.i.wheel != 0.0 {
+        app.acts.push(Act::Volume(v + std::mem::take(&mut ui.i.wheel) * 0.05));
+    }
+}
+
+fn volume(app: &mut App, ui: &mut Ui, r: Rect, bar: Rect) {
+    let v = app.set.volume;
+    mute(app, ui, r.x - 17.0, r.cy());
     let most = app.set.loudest();
     let (hot, drag) = ui.slide(id("vol"), r, 12.0);
     let drag = drag.map(|d| d * most).map(|d| if most > 1.0 && (d - 1.0).abs() < 0.04 { 1.0 } else { d }); // 100 % is easy to hit
@@ -3812,14 +3856,14 @@ fn settings(app: &mut App, ui: &mut Ui, r: Rect) {
     // one setting: what it is on the left, its switch on the right. Returns the line to put that on
     let row = |ui: &mut Ui, y: &mut f32, name: &str, about: &str, keep: f32| -> f32 {
         let room = w - keep;
-        ui.g.text(name, 15.0, W::Regular, x, *y + 16.0, room, WHITE);
-        let mut h = 36.0;
+        ui.g.text(name, 15.0, W::Regular, x, *y + if about.is_empty() { 18.0 } else { 16.0 }, room, WHITE);
+        let mut h = 44.0;
         if !about.is_empty() {
             let t = ui.g.block(about, 13.0, W::Regular, room, 0);
             ui.g.draw_block(&t, x, *y + 28.0, SUB);
             h = 40.0 + t.h;
         }
-        let cy = *y + if about.is_empty() { 16.0 } else { h / 2.0 - 4.0 };
+        let cy = *y + if about.is_empty() { 18.0 } else { h / 2.0 - 4.0 };
         *y += h;
         cy
     };
@@ -3977,13 +4021,24 @@ fn settings(app: &mut App, ui: &mut Ui, r: Rect) {
             app.set.still ^= true;
             app.changed();
         }
-        let cy = row(ui, &mut y, "Blurred cover behind the lyrics", "", 80.0);
+        let cy = row(ui, &mut y, "Cover behind the lyrics", "", 80.0);
         if toggle(ui, id("ly blur"), right, cy, app.set.lyrics_blur) {
             app.set.lyrics_blur ^= true;
             app.changed();
         }
         if app.set.lyrics_blur {
-            let cy = row(ui, &mut y, "Short videos behind the lyrics", "Songs with one of Spotify's loops show it, blurred, instead of their cover.", 80.0);
+            let cy = row(ui, &mut y, "Blur behind the lyrics", "All the way left, the cover or the video is sharp.", 260.0);
+            let bar = rect(right - 200.0, cy - 2.0, 140.0, 4.0);
+            let (hot, drag) = ui.slide(id("blur"), bar, 12.0);
+            let v = drag.map_or(app.set.blur, |d| (d * 20.0).round() / 20.0);
+            slider(ui, bar, v, hot);
+            ui.g.text_right(&format!("{:.0} %", v * 100.0), 14.0, W::Regular, right, cy, WHITE);
+            if v != app.set.blur {
+                app.set.blur = v;
+                app.film.asked.clear(); // the video is read again
+                app.changed();
+            }
+            let cy = row(ui, &mut y, "Short videos behind the lyrics", "Songs with one of Spotify's loops show it instead of their cover.", 80.0);
             if toggle(ui, id("loops"), right, cy, app.set.loops) {
                 app.set.loops ^= true;
                 app.changed();
@@ -3993,13 +4048,18 @@ fn settings(app: &mut App, ui: &mut Ui, r: Rect) {
     if shown(3) {
         head(ui, &mut y, "Fonts");
         let own = |s: &str, none: &str| if s.is_empty() { none.to_owned() } else { s.to_owned() };
-        for (i, (name, about, now)) in [("Font", "Any font on this PC.", own(&app.set.font, "Figtree")), ("Font of the lyrics", "", own(&app.set.lyrics_font, "Same as above"))].into_iter().enumerate() {
+        for (i, (name, about, now)) in [("Font", "Fonts you install yourself show up here too.", own(&app.set.font, "Figtree")), ("Font of the lyrics", "", own(&app.set.lyrics_font, "Same as above"))].into_iter().enumerate() {
             let cy = row(ui, &mut y, name, about, 320.0);
             if choice(ui, name, right, cy, &[&now], 9).is_some() {
-                let first = if i == 0 { "Figtree" } else { "Same as above" };
-                let mut m = vec![item(first, if now == first { "tick" } else { "" }, Act::Font(i == 1, String::new()))];
-                m.extend(ui.g.families().into_iter().map(|f| item(&f, if f == now { "tick" } else { "" }, Act::Font(i == 1, f.clone()))));
-                app.acts.push(Act::Menu(right - 300.0, cy + 20.0, m));
+                let mut names = ui.g.families();
+                if i == 1 {
+                    names.insert(0, "Same as above".into());
+                }
+                if !names.contains(&now) {
+                    names.push(now.clone()); // chosen when every font of Windows was offered
+                }
+                let m = names.into_iter().enumerate().map(|(n, f)| item(&f, if f == now { "tick" } else { "" }, Act::Font(i == 1, if n == 0 { String::new() } else { f.clone() })));
+                app.acts.push(Act::Menu(right - 260.0, cy + 20.0, m.collect()));
             }
         }
         let cy = row(ui, &mut y, "Weight of the lyrics", "", 320.0);
@@ -4080,7 +4140,7 @@ fn settings(app: &mut App, ui: &mut Ui, r: Rect) {
             if let Some(i) = choice(ui, "pulse", right, cy, &fresh::PULSES, app.set.pulse as usize) {
                 app.acts.push(Act::Pulse(i as u8));
             }
-            let cy = row(ui, &mut y, "Turning shapes", "The faint shapes behind the lyrics turn slowly while music plays.", 80.0);
+            let cy = row(ui, &mut y, "Turning shapes", "The faint shapes behind playlists and lyrics turn slowly while music plays.", 80.0);
             if toggle(ui, id("shapes"), right, cy, app.set.shapes) {
                 app.set.shapes ^= true;
                 app.changed();
@@ -4374,8 +4434,14 @@ fn menu(app: &mut App, ui: &mut Ui, w: f32, h: f32) {
     if !out {
         ui.hush(); // the button that opened it would cover it with its tip
     }
+    // every font in the list is written in itself
+    let face = |ui: &mut Ui, i: &(String, &'static str, Act)| match &i.2 {
+        Act::Font(false, _) => (ui.g.show_face(&i.0), 17.0),
+        Act::Font(true, f) if !f.is_empty() => (ui.g.show_face(f), 17.0),
+        _ => (W::Regular, 14.0),
+    };
     let lead = if m.items.iter().any(|i| !i.1.is_empty()) { 40.0 } else { 12.0 }; // some menus have no icons
-    let mw = m.items.iter().map(|i| ui.g.width(&i.0, 14.0, W::Regular)).fold(148.0, f32::max) + lead + 36.0;
+    let mw = m.items.iter().map(|i| { let (f, s) = face(ui, i); ui.g.width(&i.0, s, f) }).fold(148.0, f32::max) + lead + 36.0;
     let tall = |a: &Act| if matches!(a, Act::Line) { 9.0 } else { 40.0 };
     let full = m.items.iter().map(|i| tall(&i.2)).sum::<f32>() + 8.0;
     // a long one scrolls, in the larger space above or below
@@ -4399,7 +4465,8 @@ fn menu(app: &mut App, ui: &mut Ui, w: f32, h: f32) {
     let mut done = false;
     ui.push(r);
     let mut my = r.y + 4.0 - ui.scroll(key, r, full);
-    for (i, (label, icon, act)) in m.items.iter().enumerate() {
+    for (i, entry) in m.items.iter().enumerate() {
+        let (label, icon, act) = entry;
         let rr = rect(r.x + 4.0, my, mw - 8.0, tall(act));
         my = rr.bottom();
         if !ui.visible(rr) {
@@ -4420,7 +4487,8 @@ fn menu(app: &mut App, ui: &mut Ui, w: f32, h: f32) {
         if !icon.is_empty() {
             ui.g.icon(icon, rect(rr.x + 12.0, rr.cy() - 8.0, 16.0, 16.0), if hit.over { WHITE } else { SUB });
         }
-        ui.g.text(label, 14.0, W::Regular, rr.x + lead, rr.cy(), mw, c);
+        let (f, s) = face(ui, entry);
+        ui.g.text(label, s, f, rr.x + lead, rr.cy(), mw, c);
         if matches!(act, Act::Web(_)) {
             ui.g.icon("out", rect(rr.right() - 28.0, rr.cy() - 8.0, 16.0, 16.0), c);
         }

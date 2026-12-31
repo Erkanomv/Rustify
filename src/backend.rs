@@ -62,7 +62,7 @@ pub enum Cmd {
     Art(String, String),
     Lyrics(Arc<Track>),
     /// The short loop of a song, if it has one.
-    Film(String),
+    Film(String, f32),
     /// The list of artists known for AI-made music.
     Slop,
     /// A song, from where, and whether it may blend with the one before.
@@ -186,6 +186,9 @@ struct Back {
     watch: Mutex<Watch>,
     pages: Semaphore,
     pics: Semaphore,
+    /// The song whose loop is wanted, and the turn to read one: each takes a good deal of memory for a moment.
+    film_for: Mutex<String>,
+    film_turn: Semaphore,
     login_no: Mutex<u32>,
     /// The Jam's token and the link made for it.
     jam_link: Mutex<Option<(String, String)>>,
@@ -250,6 +253,8 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
         watch: Mutex::default(),
         pages: Semaphore::new(6),
         pics: Semaphore::new(12),
+        film_for: Mutex::default(),
+        film_turn: Semaphore::new(1),
         login_no: Mutex::new(0),
         jam_link: Mutex::new(None),
     });
@@ -483,8 +488,9 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
                 }
             })),
             Cmd::Slop => drop(rt.spawn(async move { b.say(Ev::Slop(crate::extras::ai_artists(&b.http).await)) })),
-            Cmd::Film(uri) => drop(rt.spawn(async move {
-                match b.film(&uri).await {
+            Cmd::Film(uri, blur) => drop(rt.spawn(async move {
+                uri.clone_into(&mut b.film_for.lock().unwrap());
+                match b.film(&uri, blur).await {
                     Ok(Some(f)) => b.say(Ev::Film(uri, f)),
                     Ok(None) => {}
                     Err(e) => note(&format!("loop: {e}")),
@@ -707,7 +713,7 @@ impl Back {
     }
 
     /// A song's loop, ready to show. It's kept among the pictures, so it loads once.
-    async fn film(&self, uri: &str) -> Res<Option<Film>> {
+    async fn film(&self, uri: &str, blur: f32) -> Res<Option<Film>> {
         let Some(url) = self.loops(&[uri.to_owned()]).await?.remove(uri) else { return Ok(None) };
         let name: String = url.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
         let path = dir().join("img").join(&name[name.len().saturating_sub(120)..]);
@@ -716,7 +722,11 @@ impl Back {
             let (half, path) = (path.with_extension("half"), path.clone());
             tokio::task::spawn_blocking(move || std::fs::write(&half, b).and_then(|_| std::fs::rename(&half, &path))).await??;
         }
-        let f = tokio::task::spawn_blocking(move || film::read(&path)).await??;
+        let _turn = self.film_turn.acquire().await?;
+        if *self.film_for.lock().unwrap() != uri {
+            return Ok(None); // skipped in the meantime
+        }
+        let f = tokio::task::spawn_blocking(move || film::read(&path, blur)).await??;
         Ok(Some(f).filter(|f| !f.frames.is_empty()))
     }
 
@@ -1807,7 +1817,15 @@ mod tests {
         let l: Library = load("library.json").unwrap();
         let t = std::time::Instant::now();
         while !matches!(erx.recv_timeout(Duration::from_secs(25)).expect("no library"), Ev::Library(_)) {}
-        l.liked.iter().take(30).for_each(|u| tx.send(Cmd::Film(u.clone())).unwrap());
+        // a quick run through ten songs, of which only the last counts, then one every five seconds
+        let songs: Vec<_> = l.liked.iter().take(13).cloned().collect();
+        std::thread::spawn(move || {
+            for (i, u) in songs.into_iter().enumerate() {
+                tx.send(Cmd::Film(u, 0.5)).unwrap();
+                std::thread::sleep(Duration::from_secs(if i < 9 { 0 } else { 5 }));
+            }
+            std::thread::sleep(Duration::from_secs(20));
+        });
         let mut n = 0;
         while let Ok(e) = erx.recv_timeout(Duration::from_secs(20).saturating_sub(t.elapsed())) {
             if let Ev::Film(_, f) = e {
@@ -1819,7 +1837,8 @@ mod tests {
                 n += 1;
             }
         }
-        println!("{n} loops for {} songs", l.liked.len().min(30));
+        println!("{n} loops");
+        assert!((1..=4).contains(&n));
     }
 
     /// The plays on every device, from the real account. Only reads.

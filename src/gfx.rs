@@ -95,6 +95,8 @@ pub enum W {
     Black,
     /// The lyrics, in the font and weight chosen for them.
     Words,
+    /// One of the fonts to choose from, by its place in `shown`.
+    Shown(u8),
 }
 
 /// The soft shapes of the new look: how many bumps, and how deep they go.
@@ -175,6 +177,8 @@ pub struct Gfx {
     /// The fonts of this PC, one of them for the app and one for the lyrics. Nothing means Rustify's own.
     system: IDWriteFontCollection,
     faces: (String, String),
+    /// Fonts that are shown to choose from, see `W::Shown`.
+    shown: Vec<String>,
     heavy: DWRITE_FONT_WEIGHT,
     /// Which font steps in for letters Figtree doesn't have.
     others: IDWriteFontFallback,
@@ -192,6 +196,8 @@ pub struct Gfx {
     /// The blurred covers behind the lyrics: only this song's and the last one's.
     soft: Vec<(String, ID2D1Bitmap1)>,
     soft_wanted: Option<String>,
+    /// How soft those are: 0 not at all, 1 the most.
+    blur: f32,
     /// The picture of the film that shows, and which one is on it.
     film: Option<(ID2D1Bitmap1, (usize, usize))>,
     /// Text that moves: no snapping to pixels, neither whole lines nor single strokes.
@@ -205,7 +211,30 @@ pub struct Gfx {
     forms: RefCell<HashMap<Form, ID2D1PathGeometry1>>,
 }
 
-static FONT: &[u8] = include_bytes!("../assets/Figtree.ttf");
+/// The fonts that come with Rustify, regular and bold. Figtree does all weights by itself.
+static FONTS: [&[u8]; 11] = [
+    include_bytes!("../assets/Figtree.ttf"),
+    include_bytes!("../assets/fonts/Outfit-Regular.ttf"),
+    include_bytes!("../assets/fonts/Outfit-Bold.ttf"),
+    include_bytes!("../assets/fonts/WorkSans-Regular.ttf"),
+    include_bytes!("../assets/fonts/WorkSans-Bold.ttf"),
+    include_bytes!("../assets/fonts/InstrumentSans-Regular.ttf"),
+    include_bytes!("../assets/fonts/InstrumentSans-Bold.ttf"),
+    include_bytes!("../assets/fonts/BricolageGrotesque-Regular.ttf"),
+    include_bytes!("../assets/fonts/BricolageGrotesque-Bold.ttf"),
+    include_bytes!("../assets/fonts/Lora-Regular.ttf"),
+    include_bytes!("../assets/fonts/Lora-Bold.ttf"),
+];
+pub const OWN: [&str; 6] = ["Figtree", "Outfit", "Work Sans", "Instrument Sans", "Bricolage Grotesque", "Lora"];
+/// Those that come with Windows and suit a player. The others Windows brings along aren't offered.
+const GOOD: [&str; 4] = ["Segoe UI", "Bahnschrift", "Verdana", "Georgia"];
+/// How the names of Windows' own fonts begin, so what's left was installed by someone.
+const WINDOWS: [&str; 64] = [
+    "Arial", "BIZ UD", "Bahnschrift", "Batang", "Calibri", "Cambria", "Candara", "Cascadia", "Comic Sans", "Consolas", "Constantia", "Corbel", "Courier", "DFKai", "DengXian", "Dotum", "Ebrima",
+    "FangSong", "Franklin Gothic", "Gabriola", "Gadugi", "Georgia", "Gulim", "Gungsuh", "HoloLens", "Impact", "Ink Free", "Javanese", "KaiTi", "Leelawadee", "Lucida", "MS ", "MV Boli", "Malgun", "Marlett",
+    "Meiryo", "Microsoft", "MingLiU", "Mongolian", "Myanmar", "NSimSun", "Nirmala", "PMingLiU", "Palatino", "Sans Serif Collection", "Segoe", "SimHei", "SimSun", "Sitka", "Sylfaen", "Symbol", "Tahoma",
+    "Times New", "Trebuchet", "Urdu Typesetting", "Verdana", "Webdings", "Wingdings", "Yu Gothic", "Yu Mincho", "Aldhabi", "Andalus", "Traditional Arabic", "Simplified Arabic",
+];
 const PIC_BUDGET: usize = 48 << 20;
 
 impl Gfx {
@@ -226,9 +255,10 @@ impl Gfx {
             let dw: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let loader = dw.CreateInMemoryFontFileLoader()?;
             dw.RegisterFontFileLoader(&loader)?;
-            let file = loader.CreateInMemoryFontFileReference(&dw, FONT.as_ptr() as _, FONT.len() as u32, None)?;
             let set = dw.CreateFontSetBuilder()?;
-            set.AddFontFile(&file)?;
+            for f in FONTS {
+                set.AddFontFile(&loader.CreateInMemoryFontFileReference(&dw, f.as_ptr() as _, f.len() as u32, None)?)?;
+            }
             let fonts = dw.CreateFontCollectionFromFontSet(&set.CreateFontSet()?)?;
 
             let mut system = None;
@@ -268,6 +298,8 @@ impl Gfx {
                 system,
                 faces: Default::default(),
                 heavy: DWRITE_FONT_WEIGHT_BOLD,
+                shown: vec![],
+                blur: 0.5,
                 _loader: loader,
                 brush,
                 stroke_style,
@@ -444,7 +476,8 @@ impl Gfx {
                 }
             }
             if let Some(key) = self.soft_wanted.take()
-                && let Ok(b) = self.bake_soft(&key, 96, 3.4)
+                && let (n, k) = ((48.0 / self.blur.max(0.01)).clamp(48.0, 640.0), self.blur)
+                && let Ok(b) = self.bake_soft(&key, n as u32, 3.4 * (k * n / 48.0).min(1.0))
             {
                 self.soft.insert(0, (key, b));
                 self.soft.truncate(3);
@@ -1036,22 +1069,27 @@ impl Gfx {
     fn make_block(&self, s: &str, size: f32, weight: W, maxw: f32, lines: u8) -> Result<TextBlock> {
         unsafe {
             let dw = match weight {
-                W::Regular => DWRITE_FONT_WEIGHT_NORMAL,
+                W::Regular | W::Shown(_) => DWRITE_FONT_WEIGHT_NORMAL,
                 W::Bold => DWRITE_FONT_WEIGHT_BOLD,
                 W::Black => DWRITE_FONT_WEIGHT_EXTRA_BOLD,
                 W::Words => self.heavy,
             };
-            let face = if weight == W::Words { &self.faces.1 } else { &self.faces.0 };
-            let own = face.is_empty();
+            let face = match weight {
+                W::Words => self.faces.1.as_str(),
+                W::Shown(i) => &self.shown[i as usize],
+                _ => &self.faces.0,
+            };
+            let face = if face.is_empty() { OWN[0] } else { face };
+            let own = OWN.contains(&face);
             let from: IDWriteFontCollection = if own { self.fonts.cast()? } else { self.system.clone() };
-            let fmt = self.dw.CreateTextFormat(&windows::core::HSTRING::from(if own { "Figtree" } else { face }), &from, dw, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
+            let fmt = self.dw.CreateTextFormat(&windows::core::HSTRING::from(face), &from, dw, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
             let text: Vec<u16> = s.encode_utf16().collect();
             let all = DWRITE_TEXT_RANGE { startPosition: 0, length: text.len() as u32 };
             let make = |text: &[u16]| -> Result<IDWriteTextLayout> {
                 let l = self.dw.CreateTextLayout(text, &fmt, maxw, 10_000.0)?;
                 l.SetWordWrapping(if lines == 1 { DWRITE_WORD_WRAPPING_NO_WRAP } else { DWRITE_WORD_WRAPPING_WRAP })?;
                 // Figtree sets a touch wider than Spotify's font: this brings line widths together
-                let track = if !own { 0.0 } else if weight == W::Black { -0.035 } else if size >= 20.0 { -0.018 } else { -0.008 };
+                let track = if face != OWN[0] { 0.0 } else if weight == W::Black { -0.035 } else if size >= 20.0 { -0.018 } else { -0.008 };
                 l.cast::<IDWriteTextLayout2>()?.SetFontFallback(&self.others)?;
                 l.cast::<IDWriteTextLayout1>()?.SetCharacterSpacing(0.0, size * track, 0.0, all)?;
                 Ok(l)
@@ -1098,7 +1136,24 @@ impl Gfx {
         }
     }
 
-    /// The names of the fonts on this PC that have letters.
+    /// To write in a font that's only shown to choose from.
+    pub fn show_face(&mut self, name: &str) -> W {
+        let at = self.shown.iter().position(|n| n == name).unwrap_or_else(|| {
+            self.shown.push(name.to_owned());
+            self.shown.len() - 1
+        });
+        W::Shown(at.min(255) as u8)
+    }
+
+    /// How blurred the pictures behind the lyrics are.
+    pub fn set_blur(&mut self, v: f32) {
+        if self.blur != v {
+            self.blur = v;
+            self.soft.clear();
+        }
+    }
+
+    /// The fonts to choose from: Rustify's own, a few good ones of Windows, and what was installed on this PC.
     pub fn families(&self) -> Vec<String> {
         let mut out: Vec<String> = unsafe {
             (0..self.system.GetFontFamilyCount())
@@ -1117,8 +1172,10 @@ impl Gfx {
                 })
                 .collect()
         };
+        let there: Vec<_> = GOOD.into_iter().filter(|g| out.iter().any(|n| n == g)).collect();
+        out.retain(|n| !n.starts_with('@') && !OWN.contains(&n.as_str()) && !WINDOWS.iter().any(|w| n.starts_with(w)));
         out.sort_by_key(|n| n.to_lowercase());
-        out
+        OWN.into_iter().chain(there).map(str::to_owned).chain(out).collect()
     }
 
     fn snapless(&self) -> D2D1_DRAW_TEXT_OPTIONS {

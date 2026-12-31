@@ -291,14 +291,17 @@ pub struct Settings {
     pub loud: bool,
     /// See `player::QUALITY`.
     pub quality: u8,
+    /// The cover shows behind the lyrics, and how blurred: 0 not at all, 1 the most.
     pub lyrics_blur: bool,
+    pub blur: f32,
     /// Songs and artists known to be AI-made are blurred.
+    #[serde(rename = "ai_blur")] // under its old name it was saved while it was still off for everyone
     pub slop: bool,
     /// Playlists have a column with play counts.
     pub counts: bool,
     /// Spotify's short loops instead of the cover behind the lyrics, for songs that have one.
     pub loops: bool,
-    /// The faint shapes on the stage turn slowly.
+    /// The new look's faint shapes turn slowly.
     pub shapes: bool,
     /// Megabytes of covers kept on the disk.
     pub cache_mb: u32,
@@ -365,7 +368,8 @@ impl Default for Settings {
             loud: false,
             quality: 1,
             lyrics_blur: true,
-            slop: false,
+            blur: 0.5,
+            slop: true,
             counts: true,
             loops: true,
             shapes: true,

@@ -892,6 +892,9 @@ impl App {
 
     /// Gets a page ready. Shows what's in memory at once and quietly refreshes it when it's older than ten minutes.
     pub fn fetch(&mut self, uri: &str) {
+        if uri.is_empty() {
+            return; // names in some lists come without an address
+        }
         // one that failed is asked for again after a moment, not with every frame that shows it
         let keep = if self.failed.contains(uri) { 5 } else { 600 };
         if self.asked.get(uri).is_some_and(|t| t.elapsed().as_secs() < keep) {

@@ -411,14 +411,14 @@ impl Ui {
     /// An angle that grows while `on`, by `speed` radians a second, and otherwise stays where it is. Something of `size` points
     /// only needs as many pictures as move its edge.
     pub fn turning(&mut self, key: u64, size: f32, speed: f32, on: bool) -> f32 {
-        let on = on && !self.still;
         let a = self.anims.entry(key).or_default();
         a.used = self.age;
-        if on {
-            a.v = (a.v + speed * self.span) % std::f32::consts::TAU;
-        }
+        // it gets going and comes to rest gently
+        let goal = if on && !self.still { speed } else { 0.0 };
+        a.speed = if self.still || (a.speed - goal).abs() < 0.03 * speed { goal } else { goal + (a.speed - goal) * (-2.5 * self.span.min(0.1)).exp() };
+        a.v = (a.v + a.speed * self.span) % std::f32::consts::TAU;
         let v = a.v;
-        if on {
+        if on && !self.still || a.speed > 0.0 {
             self.wake_in((1.0 / (size * speed)).clamp(1.0 / 60.0, 1.0 / 24.0));
         }
         v

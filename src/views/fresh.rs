@@ -58,7 +58,7 @@ fn shell(app: &mut App, ui: &mut Ui, w: f32, h: f32) -> Vec<Rect> {
 
     let mut hot = vec![];
     ui.push(nav);
-    side(app, ui, rect(nav.x, nav.y, lib_w, nav.h), &mut hot);
+    side(app, ui, rect(nav.x, nav.y, lib_w, nav.h), if lib_w > 72.0 { unfold } else { 0.0 }, &mut hot);
     ui.pop();
 
     ui.g.round(main, 8.0, BASE);
@@ -117,8 +117,8 @@ fn top(app: &mut App, ui: &mut Ui, w: f32, x: f32, hot: &mut Vec<Rect>) {
     }
 }
 
-/// The name, the places, the library and the account.
-fn side(app: &mut App, ui: &mut Ui, r: Rect, hot: &mut Vec<Rect>) {
+/// The name, the places, the library and the account. `wide` goes from 1 to 0 while it folds to icons, and fewer of them.
+fn side(app: &mut App, ui: &mut Ui, r: Rect, wide: f32, hot: &mut Vec<Rect>) {
     let open = r.w > 72.0;
     let logo = rect(r.x + 4.0, r.y, if open { 130.0 } else { r.w - 8.0 }, 40.0);
     let h = ui.button(id("app menu"), logo);
@@ -145,7 +145,14 @@ fn side(app: &mut App, ui: &mut Ui, r: Rect, hot: &mut Vec<Rect>) {
     ];
     for (icon, name, to, on) in places {
         let b = rect(r.x + 4.0, y, r.w - 8.0, ROW - 4.0);
-        let h = ui.button(id(("place", icon)), b);
+        let gone = if icon == "browse" { 1.0 - wide } else { 0.0 }; // folded, it's in the search field
+        if gone >= 1.0 {
+            continue;
+        }
+        let h = if gone > 0.0 { Hit::default() } else { ui.button(id(("place", icon)), b) };
+        if gone > 0.0 {
+            ui.g.fade(b, 1.0 - gone);
+        }
         let k = ui.ease(id((icon, "place in")), if on { 0.13 } else if h.over { 0.07 } else { 0.0 }, 18.0);
         if k > 0.0 {
             ui.g.round(b, b.h / 2.0, WHITE.a(k));
@@ -161,12 +168,15 @@ fn side(app: &mut App, ui: &mut Ui, r: Rect, hot: &mut Vec<Rect>) {
         if h.click {
             app.acts.push(Act::Go(to));
         }
+        if gone > 0.0 {
+            ui.g.unfade();
+        }
         hot.push(b);
-        y += ROW;
+        y += ROW * (1.0 - gone);
     }
 
     let me = rect(r.x, r.bottom() - 56.0, r.w, 56.0);
-    library(app, ui, rect(r.x, y + 2.0, r.w, me.y - y - 8.0));
+    library(app, ui, rect(r.x, y + 2.0, r.w, me.y - y - 8.0), wide);
 
     let h = ui.button(id("me"), if open { rect(me.x, me.y, me.w - 84.0, me.h) } else { me });
     ui.g.round(me, 8.0, if h.over { RAISED } else { BASE });
@@ -234,14 +244,16 @@ fn player(app: &mut App, ui: &mut Ui, r: Rect) {
         btn(app, ui, "mini", false, "Open the mini player", Act::Mini);
         btn(app, ui, "panel", app.set.right == 1, "Now playing view", Act::Right(1));
     }
-    btn(app, ui, "queue", app.set.right == 2, "Queue", Act::Right(2));
+    if r.w >= 480.0 {
+        btn(app, ui, "queue", app.set.right == 2, "Queue", Act::Right(2));
+    }
     let mut end = btn(app, ui, "mic", app.set.right == 4, "Lyrics", Act::Right(4));
     if r.w >= 660.0 {
         volume(app, ui, rect(end - 114.0, cy - 2.0, 88.0, 4.0), r);
         end -= 162.0;
     } else if r.w >= 480.0 {
-        let icon = vol_icon(app);
-        end = btn(app, ui, icon, false, "Mute", Act::Mute);
+        mute(app, ui, end, cy);
+        end -= 33.0;
     }
 
     // name and time in between
@@ -340,8 +352,9 @@ pub fn list_head(app: &mut App, ui: &mut Ui, r: Rect, l: &List, y: f32, cs: f32,
     let high = 48.0 + cs + p + 110.0;
     ui.g.gradient(rect(r.x, y, r.w, high), &[(0.0, tint.mix(BASE, 0.5)), (1.0, BASE)]);
     let soft = tint.mix(WHITE, 0.3);
-    ui.g.shape(Form::Flower, r.right() - 70.0, y + 70.0, 210.0, 0.3, soft.a(0.09));
-    ui.g.shape(Form::Sun, r.right() - 330.0, y + cs + 40.0, 84.0, 0.2, soft.a(0.07));
+    let spin = ui.turning(id("shapes"), 210.0, 0.07, app.p.playing && app.set.shapes);
+    ui.g.shape(Form::Flower, r.right() - 70.0, y + 70.0, 210.0, 0.3 + spin, soft.a(0.09));
+    ui.g.shape(Form::Sun, r.right() - 330.0, y + cs + 40.0, 84.0, 0.2 - 2.0 * spin, soft.a(0.07));
 
     let c = rect(r.x + p, y + 48.0, cs, cs);
     ui.g.shadow(c, 12.0, 40.0, 8.0, 0.45);

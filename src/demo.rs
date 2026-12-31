@@ -185,7 +185,7 @@ pub fn run(rx: std::sync::mpsc::Receiver<Cmd>, ev: Sender<Ev>, wake: impl Fn()) 
                 });
                 Ev::Lyrics(t.uri.clone(), crate::words::pauses(lines.collect(), t.ms))
             }
-            Ok(Cmd::Film(u)) => Ev::Film(u, crate::film::Film::made_up()),
+            Ok(Cmd::Film(u, _)) => Ev::Film(u, crate::film::Film::made_up()),
             Ok(Cmd::Home) => Ev::Home(home()),
             Ok(Cmd::Browse) => {
                 let tiles = [("Late night", 0x503750), ("Loud guitars", 0x8c1932), ("Morning coffee", 0xa56752), ("Road songs", 0x0d73ec), ("Rainy days", 0x477d95), ("New faces", 0xe8115b), ("Study room", 0x608108), ("Dance floor", 0x7358ff), ("Quiet piano", 0x1e3264), ("Gym", 0x777777), ("Old gold", 0xbc5900), ("Festival", 0xdc148c)];
