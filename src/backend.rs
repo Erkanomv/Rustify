@@ -47,6 +47,8 @@ pub struct Prefs {
 }
 
 pub enum Cmd {
+    /// Says `Ev::Sleep` after this many seconds.
+    Sleep(u64),
     Login,
     Logout,
     Open(String),
@@ -109,6 +111,7 @@ pub enum Cmd {
 }
 
 pub enum Ev {
+    Sleep,
     NeedLogin,
     Ready(String),
     Home(Vec<Shelf>),
@@ -292,6 +295,10 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
                 b.player.send(Do::Volume(v));
             }
             Cmd::Eq(eq) => drop(sound.send(S::Eq(eq))),
+            Cmd::Sleep(secs) => drop(rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                b.say(Ev::Sleep);
+            })),
             Cmd::Tune(n) => {
                 let _ = sound.send(S::Fade(n.fade as u32 * 1000));
                 b.player.send(Do::Tune(n));

@@ -11,10 +11,11 @@ Rustify plays your Spotify library and draws its window itself with Direct2D, so
 
 | | CPU, share of one core | Memory |
 |---|---|---|
-| Nothing playing | 0% | 54 MB |
-| Playing | 4% | 60 MB |
-| Lyrics, word by word | 20% | 61 MB |
-| Mini player | under 1% | 63 MB |
+| Nothing playing | 0% | 56 MB |
+| Playing | 6% | 61 MB |
+| Lyrics, word by word | 22% | 62 MB |
+| New look, stage with lyrics and moving shapes | 21% | 64 MB |
+| Mini player | 1% | 67 MB |
 
 <sub>Measured on one PC with the built-in demo. Soloist, the player that makes the sound, comes on top.</sub>
 
@@ -26,6 +27,14 @@ Rustify plays your Spotify library and draws its window itself with Direct2D, so
 | **Home** with your playlists and what Spotify suggests | **Artists** with play counts, monthly listeners and wide pictures |
 | ![Search](docs/search.jpg) | ![Settings](docs/settings.jpg) |
 | **Search** for songs, artists, albums and playlists | **Settings** with an equalizer you draw, and your own files |
+
+### New look (Beta)
+
+A second look you can try, at the very bottom of the settings. Clicking the cover in the player opens the stage: a large cover with the lyrics or the queue beside it, and shapes that move with the sound.
+
+| | |
+|---|---|
+| ![Home in the new look](docs/new.jpg) | ![The stage](docs/stage.jpg) |
 
 ## Get started
 
@@ -44,7 +53,8 @@ Coming from the Spotify app? **Settings > Import from the Spotify app** brings o
 - **Playlists:** make, rename and delete them, add or remove songs, search inside them, sort them, and get songs recommended that fit
 - **Several songs at once:** choose them with Ctrl, Shift or Ctrl + A, then add, save, queue or remove them, or drag them onto a playlist
 - **Queue:** reorder it by dragging or clear it. It's still there after a restart
-- **Lyrics:** a full page that fills in word by word where the timing is known
+- **Lyrics:** a full page that fills in word by word where the timing is known, over the blurred cover
+- **Sleep timer:** pauses the music after 15 to 90 minutes
 - **Beside the song:** a lyrics preview, the artist, the credits and what plays next
 - **Mini player:** a small window that stays on top
 - **Listening stats:** minutes, top songs and top artists for each week. They're live and count every device, from Spotify's own log of your plays, which goes back about two weeks. While Rustify is open it also times what plays on your other devices. For older weeks, open the [listening history](https://www.spotify.com/account/privacy/) Spotify sends you.

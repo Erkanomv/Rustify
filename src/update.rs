@@ -10,7 +10,7 @@ type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const LATEST: &str = "https://github.com/Erkanomv/Rustify/releases/latest/download/latest.json";
 const FROM: &str = "https://github.com/Erkanomv/Rustify/releases/download/";
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct News {
     pub version: String,
     url: String,

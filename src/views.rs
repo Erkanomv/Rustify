@@ -8,6 +8,8 @@ use crate::sound::{BANDS, LOCAL, is_gone, is_local};
 use crate::ui::*;
 use std::sync::Arc;
 
+mod fresh;
+
 const TOP: f32 = 64.0;
 const BAR: f32 = 88.0;
 const GAP: f32 = 8.0;
@@ -20,10 +22,15 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> Vec<Rect> {
         return caption(app, ui, w, 32.0);
     }
     swap(app, ui);
+    ui.fresh = !app.set.classic;
+    ui.g.plump = if ui.fresh { 2.2 } else { 1.0 };
     if app.mini {
         let hot = mini(app, ui, w, h);
         toast(app, ui, w, h);
         return hot;
+    }
+    if ui.fresh {
+        return fresh::draw(app, ui, w, h);
     }
     if app.full && app.p.cur.is_some() {
         full(app, ui, w, h);
@@ -37,24 +44,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> Vec<Rect> {
     let body = rect(GAP, TOP + strip, w - 2.0 * GAP, h - TOP - BAR - strip);
     let lyrics = *app.route() == Route::Lyrics;
 
-    // the panels give way in Spotify's order: the right one goes first, then the library folds to icons
-    if app.set.right > 0 {
-        app.right_was = app.set.right;
-    }
-    let slide = ui.ease(id("right open"), if app.set.right > 0 { 1.0 } else { 0.0 }, 18.0);
-    let unfold = ui.ease(id("lib open"), if app.set.lib_open { 1.0 } else { 0.0 }, 18.0);
-    let mut right_w = if slide > 0.0 { app.set.right_w } else { 0.0 };
-    let mut lib_w = if unfold > 0.0 { app.set.lib_w } else { 72.0 };
-    let room = |l: f32, r: f32| body.w - l - GAP - if r > 0.0 { r + GAP } else { 0.0 };
-    if room(lib_w, right_w) < 416.0 && right_w > 0.0 {
-        right_w = (right_w - (416.0 - room(lib_w, right_w))).max(280.0);
-    }
-    if room(lib_w, right_w) < 416.0 {
-        lib_w = 72.0;
-    }
-    if room(lib_w, right_w) < 416.0 {
-        right_w = 0.0;
-    }
+    let (lib_w, unfold, right_w, slide) = widths(app, ui, body.w);
     let lib = rect(body.x, body.y, 72.0 + (lib_w - 72.0) * unfold, body.h);
     let right_x = body.right() + GAP - if right_w > 0.0 { (right_w + GAP) * slide } else { 0.0 };
     let main = rect(lib.right() + GAP, body.y, right_x - GAP - lib.right() - GAP, body.h);
@@ -73,8 +63,9 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> Vec<Rect> {
     if right_w > 0.0 {
         let r = rect(right_x, body.y, right_w, body.h);
         match app.right_was {
-            2 => queue(app, ui, r),
+            2 => queue(app, ui, r, false),
             3 => friends(app, ui, r),
+            4 => fresh::words_panel(app, ui, r),
             _ => now_playing(app, ui, r),
         }
         resizer(app, ui, rect(main.right(), body.y, GAP, body.h), 1);
@@ -90,6 +81,38 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> Vec<Rect> {
     if app.sel.here != app.here {
         app.sel = Default::default();
     }
+    dragged(app, ui);
+    toast(app, ui, w, h);
+    menu(app, ui, w, h);
+    sort_menu(app, ui);
+    sheet(app, ui, w, h);
+    hot
+}
+
+/// How wide the library and the right panel are when open, each with how far it's open.
+fn widths(app: &mut App, ui: &mut Ui, all: f32) -> (f32, f32, f32, f32) {
+    // the panels give way in Spotify's order: the right one goes first, then the library folds to icons
+    if app.set.right > 0 {
+        app.right_was = app.set.right;
+    }
+    let slide = ui.ease(id("right open"), if app.set.right > 0 { 1.0 } else { 0.0 }, 18.0);
+    let unfold = ui.ease(id("lib open"), if app.set.lib_open { 1.0 } else { 0.0 }, 18.0);
+    let mut right_w = if slide > 0.0 { app.set.right_w } else { 0.0 };
+    let mut lib_w = if unfold > 0.0 { app.set.lib_w } else { 72.0 };
+    let room = |l: f32, r: f32| all - l - GAP - if r > 0.0 { r + GAP } else { 0.0 };
+    if room(lib_w, right_w) < 416.0 && right_w > 0.0 {
+        right_w = (right_w - (416.0 - room(lib_w, right_w))).max(280.0);
+    }
+    if room(lib_w, right_w) < 416.0 {
+        lib_w = 72.0;
+    }
+    if room(lib_w, right_w) < 416.0 {
+        right_w = 0.0;
+    }
+    (lib_w, unfold, right_w, slide)
+}
+
+fn dragged(app: &mut App, ui: &mut Ui) {
     if app.lib_drag.is_some() || !app.song_drag.is_empty() {
         // what is dragged travels with the cursor
         let name = match &app.lib_drag {
@@ -108,11 +131,6 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> Vec<Rect> {
             app.song_drag.clear();
         }
     }
-    toast(app, ui, w, h);
-    menu(app, ui, w, h);
-    sort_menu(app, ui);
-    sheet(app, ui, w, h);
-    hot
 }
 
 /// The newer version to tell about, unless its banner was closed.
@@ -243,7 +261,7 @@ fn mini(app: &mut App, ui: &mut Ui, w: f32, h: f32) -> Vec<Rect> {
         app.acts.push(Act::Mini);
     }
     seek(app, ui, rect(12.0, top + 56.0, w - 24.0, 4.0));
-    transport(app, ui, w / 2.0, top + 90.0);
+    transport(app, ui, w / 2.0, top + 90.0, true);
     vec![rect(0.0, top, w, FOOT)]
 }
 
@@ -261,15 +279,15 @@ fn full(app: &mut App, ui: &mut Ui, w: f32, h: f32) {
     let v = swapped(app, ui, "full cover", &t, p);
     match was.filter(|_| v < 1.0) {
         Some(o) => {
-            backdrop(app, ui, all, &o, tone(app, &o.cover, Kind::Playlist));
+            backdrop(app, ui, all, &o, tone(app, &o.cover, Kind::Playlist), 0.0);
             ui.g.fade(all, v);
-            backdrop(app, ui, all, &t, c);
+            backdrop(app, ui, all, &t, c, 0.0);
             ui.g.unfade();
             ui.g.shadow(p, 8.0, 60.0, 8.0, 0.5);
             ui.pic(&o.cover, p, 8.0, 1.0);
         }
         None => {
-            backdrop(app, ui, all, &t, c);
+            backdrop(app, ui, all, &t, c, 0.0);
             ui.g.shadow(p, 8.0, 60.0, 8.0, 0.5);
         }
     }
@@ -325,22 +343,7 @@ fn top_bar(app: &mut App, ui: &mut Ui, w: f32) -> Vec<Rect> {
     let cy = 32.0;
     let mut hot = caption(app, ui, w, TOP);
     if ui.icon_btn(id("dots"), "dots", 36.0, cy, 24.0, WHITE, "").click {
-        let mut items = vec![];
-        if app.signed_in {
-            items.extend([
-                item("New playlist", "plus", Act::Open(Sheet::New(vec![]))),
-                item("New folder", "folder", Act::Open(Sheet::Folder(None))),
-                item("Listen together", "friends", Act::Jam(false)),
-                line(),
-                item("Bigger", "zoom_in", Act::Zoom(app.set.zoom + 0.05)),
-                item("Smaller", "zoom_out", Act::Zoom(app.set.zoom - 0.05)),
-                item("Full screen", "full", Act::Full),
-                line(),
-                item("Settings", "gear", Act::Go(Route::Settings)),
-                item("Log out", "person", Act::Logout),
-            ]);
-        }
-        items.push(item("Quit", "x", Act::Quit));
+        let items = app_menu(app);
         app.acts.push(Act::Menu(20.0, 52.0, items));
     }
     let back = app.here > 0;
@@ -371,6 +374,55 @@ fn top_bar(app: &mut App, ui: &mut Ui, w: f32) -> Vec<Rect> {
     }
 
     let s = rect(x0 + 56.0, 8.0, sw, 48.0);
+    search_box(app, ui, s);
+    hot.push(rect(x0, 8.0, sw + 56.0, 48.0));
+
+    // account
+    let ax = w - 134.4 - 39.6;
+    let a = Rect::centered(ax, cy, 48.0, 48.0);
+    let ah = ui.button(id("me"), a);
+    ui.g.circle(ax, cy, 24.0, if ah.over { HILITE } else { RAISED });
+    if app.lib.face.is_empty() {
+        ui.g.circle(ax, cy, 16.0, Color(0x535353, 1.0));
+        let who = app.lib.user.chars().next().unwrap_or('R').to_uppercase().to_string();
+        ui.g.text_mid(&who, 14.0, W::Bold, ax, cy, WHITE);
+    } else {
+        ui.pic(&app.lib.face.clone(), Rect::centered(ax, cy, 32.0, 32.0), 16.0, 1.0);
+    }
+    if ah.over {
+        let name = app.lib.user.clone();
+        ui.tip(id("me"), &name, a);
+    }
+    if ah.click {
+        app.acts.push(me_menu(app, ax - 172.0, 60.0));
+    }
+    hot.push(a);
+    let fx = ax - 48.0;
+    if fx - 20.0 > s.right() {
+        let on = app.set.right == 3;
+        if ui.icon_btn(id("friends"), "people", fx, cy, 20.0, if on { RUST } else { SUB }, "Friend activity").click {
+            app.acts.push(Act::Right(3));
+        }
+        hot.push(Rect::centered(fx, cy, 36.0, 36.0));
+        let nx = fx - 40.0;
+        if nx - 20.0 > s.right() && app.signed_in {
+            let on = matches!(app.route(), Route::Page(u) if u == NEW);
+            if ui.icon_btn(id("new releases"), "bell", nx, cy, 18.0, if on { RUST } else { SUB }, "New releases").click {
+                app.acts.push(Act::Go(Route::Page(NEW.into())));
+            }
+            hot.push(Rect::centered(nx, cy, 36.0, 36.0));
+        }
+    }
+
+    if app.drop_open && app.field.focus {
+        search_drop(app, ui, s);
+    }
+    hot
+}
+
+/// The box at the top to search everything with.
+fn search_box(app: &mut App, ui: &mut Ui, s: Rect) {
+    let (cy, sw) = (s.cy(), s.w);
     let h = ui.hit(id("search"), s);
     if h.over {
         ui.cursor = Cursor::Text;
@@ -382,11 +434,11 @@ fn top_bar(app: &mut App, ui: &mut Ui, w: f32) -> Vec<Rect> {
     } else if h.over {
         ui.g.outline(s, 24.0, 1.0, Color(0x7c7c7c, 0.6));
     }
-    let si = ui.button(id("search go"), rect(s.x + 8.0, 16.0, 32.0, 32.0));
+    let si = ui.button(id("search go"), rect(s.x + 8.0, cy - 16.0, 32.0, 32.0));
     ui.g.icon("search", Rect::centered(s.x + 24.0, cy, 24.0, 24.0), SUB.mix(WHITE, t));
-    let browse = rect(s.right() - 41.0, 20.0, 24.0, 24.0);
+    let browse = rect(s.right() - 41.0, cy - 12.0, 24.0, 24.0);
     if sw > 300.0 {
-        ui.g.fill(rect(browse.x - 12.5, 20.0, 1.0, 24.0), Color(0x7c7c7c, 1.0));
+        ui.g.fill(rect(browse.x - 12.5, cy - 12.0, 1.0, 24.0), Color(0x7c7c7c, 1.0));
         let on = *app.route() == Route::Browse;
         if ui.icon_btn(id("browse"), "browse", browse.cx(), cy, 24.0, if on { WHITE } else { SUB }, "Browse").click {
             app.acts.push(Act::Go(Route::Browse));
@@ -415,61 +467,44 @@ fn top_bar(app: &mut App, ui: &mut Ui, w: f32) -> Vec<Rect> {
             (app.field.anchor, app.field.caret) = (0, app.field.text.len());
         }
     }
-    hot.push(rect(x0, 8.0, sw + 56.0, 48.0));
-
-    // account
-    let ax = w - 134.4 - 39.6;
-    let a = Rect::centered(ax, cy, 48.0, 48.0);
-    let ah = ui.button(id("me"), a);
-    ui.g.circle(ax, cy, 24.0, if ah.over { HILITE } else { RAISED });
-    if app.lib.face.is_empty() {
-        ui.g.circle(ax, cy, 16.0, Color(0x535353, 1.0));
-        let who = app.lib.user.chars().next().unwrap_or('R').to_uppercase().to_string();
-        ui.g.text_mid(&who, 14.0, W::Bold, ax, cy, WHITE);
-    } else {
-        ui.pic(&app.lib.face.clone(), Rect::centered(ax, cy, 32.0, 32.0), 16.0, 1.0);
-    }
-    if ah.over {
-        let name = app.lib.user.clone();
-        ui.tip(id("me"), &name, a);
-    }
-    if ah.click {
-        app.acts.push(Act::Menu(ax - 172.0, 60.0, vec![
-            item("Account", "", Act::Go(Route::Account)),
-            item("Profile", "", Act::Go(Route::Page(app.lib.me.clone()))),
-            item("Listening stats", "", Act::Go(Route::Stats(None))),
-            item("Friend activity", "", Act::Right(3)),
-            item("Settings", "", Act::Go(Route::Settings)),
-            line(),
-            item("Log out", "", Act::Logout),
-        ]));
-    }
-    hot.push(a);
-    let fx = ax - 48.0;
-    if fx - 20.0 > s.right() {
-        let on = app.set.right == 3;
-        if ui.icon_btn(id("friends"), "people", fx, cy, 20.0, if on { RUST } else { SUB }, "Friend activity").click {
-            app.acts.push(Act::Right(3));
-        }
-        hot.push(Rect::centered(fx, cy, 36.0, 36.0));
-        let nx = fx - 40.0;
-        if nx - 20.0 > s.right() && app.signed_in {
-            let on = matches!(app.route(), Route::Page(u) if u == NEW);
-            if ui.icon_btn(id("new releases"), "bell", nx, cy, 18.0, if on { RUST } else { SUB }, "New releases").click {
-                app.acts.push(Act::Go(Route::Page(NEW.into())));
-            }
-            hot.push(Rect::centered(nx, cy, 36.0, 36.0));
-        }
-    }
-
-    if app.drop_open && app.field.focus {
-        search_drop(app, ui, s);
-    }
-    hot
 }
 
 fn item(label: &str, icon: &'static str, act: Act) -> (String, &'static str, Act) {
     (label.into(), icon, act)
+}
+
+fn app_menu(app: &App) -> Vec<(String, &'static str, Act)> {
+    let mut items = vec![];
+    if app.signed_in {
+        items.extend([
+            item("New playlist", "plus", Act::Open(Sheet::New(vec![]))),
+            item("New folder", "folder", Act::Open(Sheet::Folder(None))),
+            item("Listen together", "friends", Act::Jam(false)),
+            line(),
+            item("Bigger", "zoom_in", Act::Zoom(app.set.zoom + 0.05)),
+            item("Smaller", "zoom_out", Act::Zoom(app.set.zoom - 0.05)),
+            item("Full screen", "full", Act::Full),
+            item("Mini player", "mini", Act::Mini),
+            item("Sleep timer", "moon", fresh::sleep_menu(app, 16.0, 60.0)),
+            line(),
+            item("Settings", "gear", Act::Go(Route::Settings)),
+            item("Log out", "person", Act::Logout),
+        ]);
+    }
+    items.push(item("Quit", "x", Act::Quit));
+    items
+}
+
+fn me_menu(app: &App, x: f32, y: f32) -> Act {
+    Act::Menu(x, y, vec![
+        item("Account", "", Act::Go(Route::Account)),
+        item("Profile", "", Act::Go(Route::Page(app.lib.me.clone()))),
+        item("Listening stats", "", Act::Go(Route::Stats(None))),
+        item("Friend activity", "", Act::Right(3)),
+        item("Settings", "", Act::Go(Route::Settings)),
+        line(),
+        item("Log out", "", Act::Logout),
+    ])
 }
 
 fn line() -> (String, &'static str, Act) {
@@ -812,7 +847,9 @@ fn cover_of(ui: &mut Ui, l: &List, r: Rect) {
 }
 
 fn library(app: &mut App, ui: &mut Ui, r: Rect) {
-    ui.g.round(r, 8.0, BASE);
+    if !ui.fresh {
+        ui.g.round(r, 8.0, BASE);
+    }
     let open = r.w > 72.0;
     let mut items = lib_items(app, app.lib_filter, &app.lib_find.text);
     if app.lib_filter < 2 && app.lib_find.text.trim().is_empty() {
@@ -831,7 +868,10 @@ fn library(app: &mut App, ui: &mut Ui, r: Rect) {
         let t = ui.ease(id("lib fold"), if ui.over(rect(r.x, r.y, r.w, 64.0)) { 1.0 } else { 0.0 }, 16.0);
         // the fold icon slides in and pushes the title aside, as Spotify does
         ui.g.icon("panel_r", Rect::centered(r.x + 28.0 - 8.0 * (1.0 - t), cy, 16.0, 16.0), if h.over { WHITE } else { SUB }.a(t));
-        ui.g.text("Your Library", 16.0, W::Bold, r.x + 20.0 + 24.0 * t, cy, 140.0, WHITE);
+        let tw = ui.g.text("Your Library", 16.0, W::Bold, r.x + 20.0 + 24.0 * t, cy, 140.0, WHITE);
+        if ui.fresh {
+            ui.g.wave(r.x + 34.0 + 24.0 * t + tw, r.right() - 58.0, cy, 2.4, 0.0, 1.6, WHITE.a(0.22));
+        }
         if h.over {
             ui.tip(id("lib fold"), "Collapse Your Library", title);
         }
@@ -1166,7 +1206,9 @@ fn sort_menu(app: &mut App, ui: &mut Ui) {
 const LIST_SORTS: [&str; 6] = ["Custom order", "Title", "Artist", "Album", "Date added", "Length"];
 
 fn main_view(app: &mut App, ui: &mut Ui, r: Rect) {
-    ui.g.round(r, 8.0, BASE);
+    if !ui.fresh {
+        ui.g.round(r, 8.0, BASE);
+    }
     ui.push(r);
     // a new page comes up quickly instead of popping in
     let key = main_key(app);
@@ -1203,7 +1245,9 @@ fn main_view(app: &mut App, ui: &mut Ui, r: Rect) {
         ui.g.unfade();
     }
     ui.pop();
-    ui.g.corners(r, 8.0, BLACK);
+    if !ui.fresh {
+        ui.g.corners(r, 8.0, BLACK);
+    }
 }
 
 fn pad(w: f32) -> f32 {
@@ -1225,7 +1269,8 @@ fn pending(app: &mut App, ui: &mut Ui, r: Rect, uri: &str) {
 
 /// The big heading: as large as fits on one line, from 96 down to 32, then wrapped to two.
 fn heading(ui: &mut Ui, s: &str, x: f32, bottom: f32, w: f32) -> f32 {
-    for size in [96.0, 72.0, 48.0, 32.0] {
+    let fresh = ui.fresh;
+    for size in [96.0, 72.0, 48.0, 32.0].into_iter().filter(|s| !fresh || *s < 72.0) {
         if ui.g.block(s, size, W::Black, 4000.0, 1).w <= w {
             let t = ui.g.block(s, size, W::Black, w + 4.0, 1);
             ui.g.draw_block(&t, x - size * 0.03, bottom - t.h, WHITE);
@@ -1241,12 +1286,85 @@ fn tone(app: &App, cover: &str, kind: Kind) -> Color {
     Color(if kind == Kind::Liked { 0x8a3a1c } else { app.tints.get(cover).copied().unwrap_or(0x535353) }, 1.0)
 }
 
+fn list_cover(app: &mut App, ui: &mut Ui, l: &List, c: Rect) {
+    cover_of(ui, l, c);
+    if l.mine {
+        // one's own playlist: its picture opens its details
+        let h = ui.button(id("edit list"), c);
+        if h.over {
+            ui.g.round(c, 4.0, BLACK.a(0.55));
+            ui.g.icon("pen", Rect::centered(c.cx(), c.cy(), 40.0, 40.0), WHITE);
+        }
+        if h.click {
+            app.acts.push(Act::Open(Sheet::Rename(l.uri.clone())));
+        }
+    }
+}
+
+fn list_label(app: &App, l: &List) -> String {
+    match app.lib.items.iter().find(|i| l.mine && i.uri == l.uri) {
+        Some(i) if i.public => "Public Playlist".into(),
+        Some(_) => "Private Playlist".into(),
+        None => l.label.clone(),
+    }
+}
+
+fn list_head(app: &mut App, ui: &mut Ui, r: Rect, l: &List, y: f32, cs: f32, tint: Color) {
+    let p = pad(r.w);
+    let head = 48.0 + cs + p;
+    let deep = tint.mix(BLACK, 0.62);
+    ui.g.gradient(rect(r.x, y, r.w, head), &[(0.0, tint), (1.0, tint.mix(BLACK, 0.42))]);
+    ui.g.gradient(rect(r.x, y + head, r.w, 173.0), &[(0.0, deep.mix(BASE, 0.3)), (1.0, BASE)]);
+    let c = rect(r.x + p, y + 48.0, cs, cs);
+    ui.g.shadow(c, 4.0, 60.0, 4.0, 0.5);
+    list_cover(app, ui, l, c);
+    let tx = c.right() + p;
+    let tw = r.right() - p - tx;
+    // who, when, how many
+    let my = c.bottom() - 12.0;
+    let mut x = tx;
+    if !app.lib.face.is_empty() && l.owner.uri == app.lib.me {
+        ui.pic(&app.lib.face.clone(), Rect::centered(x + 12.0, my, 24.0, 24.0), 12.0, 1.0);
+        x += 30.0;
+    }
+    if !l.owner.name.is_empty() {
+        let (h, w) = ui.link(id("owner"), &l.owner.name, 14.0, W::Bold, x, my, tw * 0.6, WHITE);
+        if h.click && !l.owner.uri.is_empty() {
+            app.acts.push(Act::Go(Route::Page(l.owner.uri.clone())));
+        }
+        x += w;
+    }
+    let mut info = vec![];
+    if !l.year.is_empty() {
+        info.push(l.year.clone());
+    }
+    let n = l.total.max(l.tracks.len());
+    if n > 0 {
+        let ms: u64 = l.tracks.iter().map(|t| t.ms as u64).sum();
+        info.push(if l.tracks.len() == n { format!("{}, {}", songs(n), long_time(ms)) } else { songs(n) });
+    }
+    let mut s = info.join(" • ");
+    if !s.is_empty() && !l.owner.name.is_empty() {
+        s = format!(" • {s}");
+    }
+    ui.g.text(&s, 14.0, W::Regular, x, my, r.right() - p - x, WHITE.a(0.7));
+    let mut b = c.bottom() - 26.0;
+    if !l.desc.is_empty() && cs > 150.0 {
+        ui.g.text(&l.desc, 14.0, W::Regular, tx, b - 9.0, tw, WHITE.a(0.7));
+        b -= 26.0;
+    }
+    let hh = heading(ui, &l.title, tx, b, tw);
+    ui.g.text(&list_label(app, l), 14.0, W::Regular, tx, b - hh - 8.0, tw, WHITE);
+}
+
 fn list_page(app: &mut App, ui: &mut Ui, r: Rect, l: &List) {
     let p = pad(r.w);
     let cs = (0.247 * r.w - 20.5).clamp(128.0, 232.0);
     let head = 48.0 + cs + p;
     let chips = if l.mine { 48.0 } else { 0.0 };
-    let rows_at = head + 96.0 + chips + 57.0;
+    // the new look goes without column names
+    let names = if ui.fresh { 4.0 } else { 57.0 };
+    let rows_at = head + 96.0 + chips + names;
     let songlist = app.shown(l);
     let tracks: &[Arc<Track>] = &songlist;
     let own = l.mine && l.kind == Kind::Playlist && app.list_find.text.trim().is_empty();
@@ -1264,64 +1382,7 @@ fn list_page(app: &mut App, ui: &mut Ui, r: Rect, l: &List) {
     let playing = app.p.ctx.uri == l.uri && app.p.playing;
 
     if off < head + 240.0 {
-        ui.g.gradient(rect(r.x, y, r.w, head), &[(0.0, tint), (1.0, tint.mix(BLACK, 0.42))]);
-        ui.g.gradient(rect(r.x, y + head, r.w, 173.0), &[(0.0, deep.mix(BASE, 0.3)), (1.0, BASE)]);
-        let c = rect(r.x + p, y + 48.0, cs, cs);
-        ui.g.shadow(c, 4.0, 60.0, 4.0, 0.5);
-    cover_of(ui, l, c);
-    if l.mine {
-        // one's own playlist: its picture opens its details
-        let h = ui.button(id("edit list"), c);
-        if h.over {
-            ui.g.round(c, 4.0, BLACK.a(0.55));
-            ui.g.icon("pen", Rect::centered(c.cx(), c.cy(), 40.0, 40.0), WHITE);
-        }
-        if h.click {
-            app.acts.push(Act::Open(Sheet::Rename(l.uri.clone())));
-        }
-    }
-        let tx = c.right() + p;
-        let tw = r.right() - p - tx;
-        // who, when, how many
-        let my = c.bottom() - 12.0;
-        let mut x = tx;
-        if !app.lib.face.is_empty() && l.owner.uri == app.lib.me {
-            ui.pic(&app.lib.face.clone(), Rect::centered(x + 12.0, my, 24.0, 24.0), 12.0, 1.0);
-            x += 30.0;
-        }
-        if !l.owner.name.is_empty() {
-            let (h, w) = ui.link(id("owner"), &l.owner.name, 14.0, W::Bold, x, my, tw * 0.6, WHITE);
-            if h.click && !l.owner.uri.is_empty() {
-                app.acts.push(Act::Go(Route::Page(l.owner.uri.clone())));
-            }
-            x += w;
-        }
-        let mut info = vec![];
-        if !l.year.is_empty() {
-            info.push(l.year.clone());
-        }
-        let n = l.total.max(l.tracks.len());
-        if n > 0 {
-            let ms: u64 = l.tracks.iter().map(|t| t.ms as u64).sum();
-            info.push(if l.tracks.len() == n { format!("{}, {}", songs(n), long_time(ms)) } else { songs(n) });
-        }
-        let mut s = info.join(" • ");
-        if !s.is_empty() && !l.owner.name.is_empty() {
-            s = format!(" • {s}");
-        }
-        ui.g.text(&s, 14.0, W::Regular, x, my, r.right() - p - x, WHITE.a(0.7));
-        let mut b = c.bottom() - 26.0;
-        if !l.desc.is_empty() && cs > 150.0 {
-            ui.g.text(&l.desc, 14.0, W::Regular, tx, b - 9.0, tw, WHITE.a(0.7));
-            b -= 26.0;
-        }
-        let hh = heading(ui, &l.title, tx, b, tw);
-        let label = match app.lib.items.iter().find(|i| l.mine && i.uri == l.uri) {
-            Some(i) if i.public => "Public Playlist",
-            Some(_) => "Private Playlist",
-            None => &l.label,
-        };
-        ui.g.text(label, 14.0, W::Regular, tx, b - hh - 8.0, tw, WHITE);
+        if ui.fresh { fresh::list_head(app, ui, r, l, y, cs, tint) } else { list_head(app, ui, r, l, y, cs, tint) }
         let cy = y + head + 48.0;
         actions(app, ui, r, cy, p, &l.uri, playing, &l.title);
         if l.kind != Kind::Album {
@@ -1405,18 +1466,20 @@ fn list_page(app: &mut App, ui: &mut Ui, r: Rect, l: &List) {
         if off > head + 20.0 {
             sticky(app, ui, r, p, &l.uri, &l.title, playing);
         }
-        if off > head + 32.0 + chips {
+        if off > head + 32.0 + chips && !ui.fresh {
             ui.g.fill(rect(r.x, hy, r.w, 37.0), Color(0x1a1a1a, 1.0));
         }
     }
-    let sort = (l.kind != Kind::Album).then(|| app.sort_of(&l.uri));
-    if let Some(s) = cols.header(ui, hy + 18.0, sort) {
-        app.acts.push(Act::SortList(l.uri.clone(), s));
+    if !ui.fresh {
+        let sort = (l.kind != Kind::Album).then(|| app.sort_of(&l.uri));
+        if let Some(s) = cols.header(ui, hy + 18.0, sort) {
+            app.acts.push(Act::SortList(l.uri.clone(), s));
+        }
+        if l.kind == Kind::Album && l.tracks.iter().any(|t| t.plays > 0) {
+            ui.g.text_right("Plays", 14.0, W::Regular, row.right() - 150.0, hy + 18.0, SUB);
+        }
+        ui.g.fill(rect(row.x, hy + 36.0, row.w, 1.0), Color(0xffffff, 0.10));
     }
-    if l.kind == Kind::Album && l.tracks.iter().any(|t| t.plays > 0) {
-        ui.g.text_right("Plays", 14.0, W::Regular, row.right() - 150.0, hy + 18.0, SUB);
-    }
-    ui.g.fill(rect(row.x, hy + 36.0, row.w, 1.0), Color(0xffffff, 0.10));
     ui.scrollbar(key, rect(r.x, r.y + 64.0, r.w, r.h - 64.0), content - 64.0);
 }
 
@@ -1597,6 +1660,9 @@ fn track_row(app: &mut App, ui: &mut Ui, r: Rect, cols: &Cols, tracks: &[Arc<Tra
     if lit > 0.0 {
         ui.g.round(r, 4.0, WHITE.a(lit));
     }
+    if cur && ui.fresh {
+        ui.g.round(r, 4.0, RUST.a(0.10));
+    }
     let movable = !is_local(&t.uri) && !is_gone(&t.uri);
     if h.held && ui.drag.is_none() && movable && (ui.i.x - ui.from.0).hypot(ui.i.y - ui.from.1) > 6.0 {
         ui.drag = Some(key);
@@ -1628,6 +1694,8 @@ fn track_row(app: &mut App, ui: &mut Ui, r: Rect, cols: &Cols, tracks: &[Arc<Tra
     if t.plays > 0 && cols.album.is_none() {
         end -= 124.0;
         ui.g.text_right(&grouped(t.plays), 14.0, W::Regular, r.right() - 150.0, cy, if h.over { WHITE } else { SUB });
+    } else if ctx.uri.contains(":stats") {
+        end -= 84.0; // how often it was played stands there
     }
     if cols.album.is_some() || ctx.uri.contains(":artist:") {
         ui.pic(&t.cover, rect(x, cy - 20.0, 40.0, 40.0), 4.0, 1.0);
@@ -2836,11 +2904,14 @@ fn artist_pic(app: &mut App, ui: &mut Ui, a: &Named, c: Rect) {
     }
 }
 
-fn queue(app: &mut App, ui: &mut Ui, r: Rect) {
-    ui.g.round(r, 8.0, BASE);
+/// `stage`: it stands on the stage instead of in its own panel.
+fn queue(app: &mut App, ui: &mut Ui, r: Rect, stage: bool) {
+    if !stage {
+        ui.g.round(r, 8.0, BASE);
+    }
     let x = r.x + 16.0;
     ui.g.text("Queue", 16.0, W::Bold, x, r.y + 32.0, 200.0, WHITE);
-    if ui.icon_btn(id("close queue"), "close", r.right() - 28.0, r.y + 32.0, 16.0, SUB, "Close").click {
+    if !stage && ui.icon_btn(id("close queue"), "close", r.right() - 28.0, r.y + 32.0, 16.0, SUB, "Close").click {
         app.acts.push(Act::Right(2));
     }
     let view = rect(r.x, r.y + 64.0, r.w, r.h - 64.0);
@@ -2884,7 +2955,7 @@ fn queue(app: &mut App, ui: &mut Ui, r: Rect) {
     ui.g.text("Now playing", 16.0, W::Bold, x, y + 16.0, 300.0, WHITE);
     y += 36.0;
     if let Some(t) = app.p.cur.clone() {
-        row(app, ui, y, &t, id("q now"), Act::Toggle, None);
+        row(app, ui, y, &t, id(("q now", stage)), Act::Toggle, None);
     }
     y += 76.0;
     if !hand.is_empty() {
@@ -2896,7 +2967,7 @@ fn queue(app: &mut App, ui: &mut Ui, r: Rect) {
         y += 40.0;
         let top = y;
         for (i, t) in hand.iter().enumerate() {
-            let k = id(("q hand", i));
+            let k = id(("q hand", stage, i));
             row(app, ui, y, t, k, Act::PlayQueued(i), Some(Act::Unqueue(i)));
             if ui.i.down && ui.drag.is_none() && rect(r.x + 8.0, y, r.w - 16.0, 64.0).has(ui.from.0, ui.from.1) && view.has(ui.from.0, ui.from.1) && (ui.i.y - ui.from.1).abs() > 6.0 {
                 ui.drag = Some(k);
@@ -2922,13 +2993,15 @@ fn queue(app: &mut App, ui: &mut Ui, r: Rect) {
         ui.g.text(&format!("Next from: {from}"), 16.0, W::Bold, x, y + 16.0, r.w - 32.0, WHITE);
         y += 40.0;
         for (i, t) in &up {
-            row(app, ui, y, t, id(("q up", i)), Act::JumpQueue(*i), None);
+            row(app, ui, y, t, id(("q up", stage, i)), Act::JumpQueue(*i), None);
             y += 64.0;
         }
     }
     ui.scrollbar(key, view, content);
     ui.pop();
-    ui.g.corners(r, 8.0, BLACK);
+    if !stage {
+        ui.g.corners(r, 8.0, BLACK);
+    }
 }
 
 // ---------- lyrics ----------
@@ -2944,7 +3017,7 @@ fn wake_for_line(app: &App, ui: &mut Ui, l: &[Line]) {
 }
 
 /// The song's colours behind the lyrics and the full-screen cover.
-fn backdrop(app: &App, ui: &mut Ui, r: Rect, t: &Track, flat: Color) {
+fn backdrop(app: &App, ui: &mut Ui, r: Rect, t: &Track, flat: Color, drift: f32) {
     ui.g.fill(r, flat.mix(BLACK, 0.45));
     if app.set.lyrics_blur && !t.cover.is_empty() {
         let small = pic_key(&t.cover, 160);
@@ -2953,20 +3026,35 @@ fn backdrop(app: &App, ui: &mut Ui, r: Rect, t: &Track, flat: Color) {
         }
         // a square, drawn to cover the page
         let s = r.w.max(r.h);
-        if ui.g.soft_pic(&small, Rect::centered(r.cx(), r.cy(), s, s), 1.0) {
-            ui.g.fill(r, BLACK.a(0.42));
+        // the photo is larger than the page and wanders; at its smallest it still covers every corner
+        let (big, dx, dy) = (1.3 + 0.05 * drift.sin(), 0.11 * drift.cos(), 0.11 * (2.0 * drift).sin());
+        if ui.g.soft_pic(&small, Rect::centered(r.cx() + dx * s, r.cy() + dy * s, s * big, s * big), 1.0) {
+            ui.g.fill(r, BLACK.a(0.57));
         } else {
             ui.more = true;
         }
     }
 }
 
-/// The lyrics: the cover on the left, the lines on the right. When the song changes, one glides out while the next glides in.
-fn lyrics_page(app: &mut App, ui: &mut Ui, r: Rect) {
-    ui.g.round(r, 8.0, BASE);
-    let Some(t) = app.p.cur.clone() else {
-        return ui.g.text_mid("Play a song to read along", 20.0, W::Bold, r.cx(), r.cy(), SUB);
-    };
+/// The soft picture of the cover that fills the page, passing over to the next song's.
+fn behind(app: &mut App, ui: &mut Ui, r: Rect, t: &Arc<Track>, old: Option<&Arc<Track>>, f: f32) {
+    let flat = tone(app, &t.cover, Kind::Playlist);
+    let drift = ui.turning(id("drift"), 60.0, 0.17, app.p.playing && app.set.lyrics_blur);
+    if let Some(o) = old {
+        ui.more = true;
+        let was = tone(app, &o.cover, Kind::Playlist);
+        backdrop(app, ui, r, o, was, drift);
+        ui.g.fade(r, f);
+        backdrop(app, ui, r, t, flat, drift);
+        ui.g.unfade();
+    } else {
+        app.turn.old = None;
+        backdrop(app, ui, r, t, flat, drift);
+    }
+}
+
+/// Notices that another song plays. Returns how far the change is and the song before, while it still shows.
+fn turned(app: &mut App, ui: &mut Ui, t: &Arc<Track>) -> (f32, Option<Arc<Track>>) {
     let turn = &mut app.turn;
     if turn.now.as_ref().is_none_or(|n| n.uri != t.uri) {
         // only while the page is being looked at: opening it later isn't a change
@@ -2980,20 +3068,51 @@ fn lyrics_page(app: &mut App, ui: &mut Ui, r: Rect) {
     app.turn.seen = Some((std::time::Instant::now(), app.p.pos()));
     let f = app.turn.since.map_or(1.0, |s| (s.elapsed().as_secs_f32() / 0.65).min(1.0));
     let old = app.turn.old.clone().filter(|_| f < 1.0);
+    (f, old)
+}
+
+/// The lines in `area`, the old song's going out while the new one's come in.
+fn words(app: &mut App, ui: &mut Ui, r: Rect, area: Rect, t: &Arc<Track>, old: Option<&Arc<Track>>, f: f32) {
+    let out = 1.0 - (1.0 - f).powi(3);
+    if let Some(o) = old
+        && f < 0.4
+        && let Some(l) = app.lyrics.get(&o.uri).filter(|l| !l.is_empty()).cloned()
+    {
+        ui.g.fade(r, 1.0 - f / 0.4);
+        let ms = app.turn.old_ms;
+        sung(app, ui, rect(area.x, area.y - 30.0 * out, area.w, area.h), o, &l, Some(ms));
+        ui.g.unfade();
+    }
+    let l = app.lyrics.get(&t.uri).cloned();
+    // lines that arrive late come in softly as well
+    let late = ui.ease(id(("lyrics", &t.uri, "fresh")), l.is_none() as u8 as f32, 9.0);
+    let a = if old.is_some() { ((f - 0.25) / 0.75).max(0.0) } else { 1.0 } * (1.0 - late);
+    if let Some(l) = l.filter(|_| a > 0.0) {
+        if a < 1.0 {
+            ui.g.fade(r, a);
+        }
+        let area = if old.is_some() { rect(area.x, area.y + 30.0 * (1.0 - out), area.w, area.h) } else { area };
+        if l.is_empty() {
+            ui.g.text("No lyrics for this one", 28.0, W::Bold, area.x, area.cy(), area.w, WHITE.a(0.6));
+        } else {
+            sung(app, ui, area, t, &l, None);
+        }
+        if a < 1.0 {
+            ui.g.unfade();
+        }
+    }
+}
+
+/// The lyrics: the cover on the left, the lines on the right. When the song changes, one glides out while the next glides in.
+fn lyrics_page(app: &mut App, ui: &mut Ui, r: Rect) {
+    ui.g.round(r, 8.0, BASE);
+    let Some(t) = app.p.cur.clone() else {
+        return ui.g.text_mid("Play a song to read along", 20.0, W::Bold, r.cx(), r.cy(), SUB);
+    };
+    let (f, old) = turned(app, ui, &t);
     let out = 1.0 - (1.0 - f).powi(3); // quick at first, then settling
     ui.push(r);
-    let flat = tone(app, &t.cover, Kind::Playlist);
-    if let Some(o) = &old {
-        ui.more = true;
-        let was = tone(app, &o.cover, Kind::Playlist);
-        backdrop(app, ui, r, o, was);
-        ui.g.fade(r, f);
-        backdrop(app, ui, r, &t, flat);
-        ui.g.unfade();
-    } else {
-        app.turn.old = None;
-        backdrop(app, ui, r, &t, flat);
-    }
+    behind(app, ui, r, &t, old.as_ref(), f);
     // with room to spare, the cover stands beside the lines
     let wide = r.w >= 860.0;
     let mut x = r.x + (r.w * 0.06).clamp(24.0, 64.0);
@@ -3027,33 +3146,7 @@ fn lyrics_page(app: &mut App, ui: &mut Ui, r: Rect) {
         x = c.right() + (r.w * 0.06).clamp(32.0, 80.0);
     }
     let area = rect(x, r.y, (r.right() - 40.0 - x).min(860.0), r.h);
-    if let Some(o) = &old
-        && f < 0.4
-        && let Some(l) = app.lyrics.get(&o.uri).filter(|l| !l.is_empty()).cloned()
-    {
-        ui.g.fade(r, 1.0 - f / 0.4);
-        let ms = app.turn.old_ms;
-        sung(app, ui, rect(area.x, area.y - 30.0 * out, area.w, area.h), o, &l, Some(ms));
-        ui.g.unfade();
-    }
-    let l = app.lyrics.get(&t.uri).cloned();
-    // lines that arrive late come in softly as well
-    let late = ui.ease(id(("lyrics", &t.uri, "fresh")), l.is_none() as u8 as f32, 9.0);
-    let a = if old.is_some() { ((f - 0.25) / 0.75).max(0.0) } else { 1.0 } * (1.0 - late);
-    if let Some(l) = l.filter(|_| a > 0.0) {
-        if a < 1.0 {
-            ui.g.fade(r, a);
-        }
-        let area = if old.is_some() { rect(area.x, area.y + 30.0 * (1.0 - out), area.w, area.h) } else { area };
-        if l.is_empty() {
-            ui.g.text("No lyrics for this one", 28.0, W::Bold, area.x, area.cy(), area.w, WHITE.a(0.6));
-        } else {
-            sung(app, ui, area, &t, &l, None);
-        }
-        if a < 1.0 {
-            ui.g.unfade();
-        }
-    }
+    words(app, ui, r, area, &t, old.as_ref(), f);
     ui.pop();
     if !app.full {
         ui.g.corners(r, 8.0, BLACK);
@@ -3092,7 +3185,7 @@ fn sung(app: &mut App, ui: &mut Ui, r: Rect, t: &Arc<Track>, l: &[Line], left: O
     } else if live {
         app.look = (0.0, None);
     }
-    let key = id(("lyrics", &t.uri));
+    let key = id(("lyrics", &t.uri, r.w as i32));
     let goal = on + if live { app.look.0 } else { 0.0 };
     let off = ui.ease(id((key, "at")), goal, if looking { 16.0 } else { 8.0 });
     let anchor = if off == goal { px(r.y + r.h * 0.36) } else { r.y + r.h * 0.36 };
@@ -3111,6 +3204,11 @@ fn sung(app: &mut App, ui: &mut Ui, r: Rect, t: &Arc<Track>, l: &[Line], left: O
         let a = ui.ease(id((key, i, "a")), if now { 1.0 } else if h.over { 0.85 } else { dim }, 9.0);
         // it goes out softly at both ends of the page
         let edge = ((lr.cy() - r.y) / 70.0).min((r.bottom() - lr.cy()) / 110.0).clamp(0.0, 1.0);
+        if ui.fresh && live && a > 0.56 && x.text != "♪" {
+            let tw = ui.g.block(&x.text, size, W::Bold, r.w, 0).w;
+            let b = rect(r.x - size * 0.5, y - size * 0.22, tw + size, lr.h + size * 0.44);
+            ui.g.round(b, (size * 0.8).max(9.0), WHITE.a((a - 0.56) * 0.2 * edge));
+        }
         if x.text == "♪" {
             let next = l.get(i + 1).map_or(t.ms, |n| n.ms);
             let f = if now { (pos - x.ms) as f32 / (next.saturating_sub(x.ms)).max(1) as f32 } else { 0.0 };
@@ -3147,18 +3245,19 @@ fn sung(app: &mut App, ui: &mut Ui, r: Rect, t: &Arc<Track>, l: &[Line], left: O
 
 
 /// Shuffle, back, play, forward, repeat.
-fn transport(app: &mut App, ui: &mut Ui, mid: f32, cy: f32) {
+fn transport(app: &mut App, ui: &mut Ui, mid: f32, cy: f32, wide: bool) {
     let has = app.p.cur.is_some();
     let dim = Color(0x4d4d4d, 1.0);
     let base = if has { SUB } else { dim };
     let sh = app.set.shuffle;
-    if ui.icon_btn(id("shuffle"), "shuffle", mid - 88.0, cy, 16.0, if sh { RUST } else { base }, if sh { "Disable shuffle" } else { "Enable shuffle" }).click {
+    if wide && ui.icon_btn(id("shuffle"), "shuffle", mid - 88.0, cy, 16.0, if sh { RUST } else { base }, if sh { "Disable shuffle" } else { "Enable shuffle" }).click {
         app.acts.push(Act::Shuffle);
     }
     if ui.icon_btn(id("prev"), "prev", mid - 48.0, cy, 16.0, base, "Previous").click && has {
         app.acts.push(Act::Prev);
     }
-    let ph = ui.play_btn(id("play"), mid, cy, 32.0, app.p.playing, if has { WHITE } else { dim }, 1.0);
+    let (d, tone) = if ui.fresh { (42.0, RUST) } else { (32.0, WHITE) };
+    let ph = ui.play_btn(id("play"), mid, cy, d, app.p.playing, if has { tone } else { dim }, 1.0);
     if ph.over {
         ui.tip(id("play"), if app.p.playing { "Pause" } else { "Play" }, Rect::centered(mid, cy, 32.0, 32.0));
     }
@@ -3170,11 +3269,11 @@ fn transport(app: &mut App, ui: &mut Ui, mid: f32, cy: f32) {
     }
     let rp = app.set.repeat;
     let tip = ["Enable repeat", "Enable repeat one", "Disable repeat"][rp as usize % 3];
-    if ui.icon_btn(id("repeat"), if rp == 2 { "repeat1" } else { "repeat" }, mid + 88.0, cy, 16.0, if rp > 0 { RUST } else { base }, tip).click {
+    if wide && ui.icon_btn(id("repeat"), if rp == 2 { "repeat1" } else { "repeat" }, mid + 88.0, cy, 16.0, if rp > 0 { RUST } else { base }, tip).click {
         app.acts.push(Act::Repeat);
     }
     for (on, x) in [(sh, mid - 88.0), (rp > 0, mid + 88.0)] {
-        if on {
+        if on && wide {
             ui.g.circle(x, cy + 14.0, 2.0, RUST);
         }
     }
@@ -3190,7 +3289,7 @@ fn seek(app: &mut App, ui: &mut Ui, track: Rect) -> Option<(u32, u32)> {
     let has = app.p.cur.is_some();
     let (hot, drag) = if has { ui.slide(id("seek"), track, 8.0) } else { (false, None) };
     let f = drag.unwrap_or(if len > 0 { pos as f32 / len as f32 } else { 0.0 });
-    slider(ui, track, f, hot);
+    if ui.fresh { fresh::time_line(ui, track, f, hot, app.p.playing) } else { slider(ui, track, f, hot) }
     if let Some(d) = drag
         && ui.i.released
     {
@@ -3223,7 +3322,7 @@ fn bar(app: &mut App, ui: &mut Ui, r: Rect) {
         let lx = ui.ease(id("bar like x"), 88.0 + tw.max(aw) + 28.0, 14.0); // it slides along as the name's length changes
         save_btn(app, ui, id("bar like"), lx, c.cy(), 16.0, &t, true);
     }
-    transport(app, ui, mid, r.y + 32.0);
+    transport(app, ui, mid, r.y + 32.0, true);
     let pw = (r.w * 0.4 - 123.0).clamp(120.0, 626.0);
     let track = rect(mid - pw / 2.0, r.y + 62.4, pw, 4.0);
     if let Some((shown, len)) = seek(app, ui, track) {
@@ -3244,27 +3343,40 @@ fn bar(app: &mut App, ui: &mut Ui, r: Rect) {
     };
     btn(app, ui, "mic", 285.5, on_ly, "Lyrics", if on_ly { Act::Back } else { Act::Go(Route::Lyrics) });
     btn(app, ui, "queue", 253.0, app.set.right == 2, "Queue", Act::Right(2));
-    let v = app.set.volume;
-    let vi = if v <= 0.0 { "vol0" } else if v < 0.5 { "vol1" } else { "vol2" };
-    btn(app, ui, vi, 221.5, false, if v <= 0.0 { "Unmute" } else { "Mute" }, Act::Mute);
     btn(app, ui, "panel", 88.5, app.set.right == 1, "Now playing view", Act::Right(1));
     btn(app, ui, "mini", 56.0, false, "Open the mini player", Act::Mini);
     btn(app, ui, "full", 23.5, app.full, if app.full { "Exit full screen" } else { "Enter full screen" }, Act::Full);
-    let vol = rect(r.w - 204.5, cy - 2.0, 93.0, 4.0);
-    let (hot, drag) = ui.slide(id("vol"), vol, 12.0);
+    volume(app, ui, rect(r.w - 204.5, cy - 2.0, 93.0, 4.0), r);
+}
+
+fn vol_icon(app: &App) -> &'static str {
+    let v = app.set.volume;
+    if v <= 0.0 { "vol0" } else if v < 0.5 { "vol1" } else { "vol2" }
+}
+
+/// The volume with its button in front. The wheel works anywhere near it, as high as `bar`.
+fn volume(app: &mut App, ui: &mut Ui, r: Rect, bar: Rect) {
+    let v = app.set.volume;
+    if ui.icon_btn(id("mute"), vol_icon(app), r.x - 17.0, r.cy(), 16.0, SUB, if v <= 0.0 { "Unmute" } else { "Mute" }).click {
+        app.acts.push(Act::Mute);
+    }
+    let (hot, drag) = ui.slide(id("vol"), r, 12.0);
     if let Some(d) = drag
         && (d != v || ui.i.released)
     {
         app.acts.push(Act::Volume(d));
     }
-    let wheel = ui.over(rect(vol.x - 24.0, r.y, vol.w + 40.0, r.h)).then(|| std::mem::take(&mut ui.i.wheel)).unwrap_or(0.0);
+    let wheel = ui.over(rect(r.x - 24.0, bar.y, r.w + 40.0, bar.h)).then(|| std::mem::take(&mut ui.i.wheel)).unwrap_or(0.0);
     if wheel != 0.0 {
         app.acts.push(Act::Volume((v + wheel * 0.05).clamp(0.0, 1.0)));
     }
-    slider(ui, vol, drag.unwrap_or(v), hot);
+    slider(ui, r, drag.unwrap_or(v), hot);
 }
 
 fn slider(ui: &mut Ui, r: Rect, f: f32, hot: bool) {
+    if ui.fresh {
+        return fresh::slider(ui, r, f, hot);
+    }
     ui.g.round(r, 2.0, Color(0x4d4d4d, 1.0));
     if f > 0.0 {
         ui.g.round(rect(r.x, r.y, (r.w * f).max(4.0), r.h), 2.0, if hot { RUST } else { WHITE });
@@ -3497,6 +3609,8 @@ fn account(app: &mut App, ui: &mut Ui, r: Rect) {
     ui.scrollbar(key, r, content);
 }
 
+const PARTS: [&str; 7] = ["Account", "Sound", "Music", "Display", "Rustify", "Shortcuts", "New look (Beta)"];
+
 fn settings(app: &mut App, ui: &mut Ui, r: Rect) {
     let p = pad(r.w);
     let w = (r.w - 2.0 * p).min(820.0);
@@ -3527,166 +3641,206 @@ fn settings(app: &mut App, ui: &mut Ui, r: Rect) {
         cy
     };
 
-    head(ui, &mut y, "Account");
-    let face = rect(x, y, 48.0, 48.0);
-    let (user, pic) = (app.lib.user.clone(), app.lib.face.clone());
-    ui.pic(&pic, face, 24.0, 1.0);
-    ui.g.text(&user, 16.0, W::Bold, x + 64.0, face.cy(), w * 0.4, WHITE);
-    if let Some(i) = choice(ui, "account", right, face.cy(), &["Your account", "Log out"], 9) {
-        app.acts.push(if i == 0 { Act::Go(Route::Account) } else { Act::Logout });
-    }
-    y += 56.0;
-
-    let cy = row(ui, &mut y, "Import from the Spotify app", "Playlists, likes, pins, folders of local files, volume, volume levelling, crossfade and autostart. Its equalizer can't be read, so set that below.", 130.0);
-    if choice(ui, "import", right, cy, &["Import"], 9).is_some() {
-        app.acts.push(Act::Import);
-    }
-
-    head(ui, &mut y, "Sound");
-    let cy = row(ui, &mut y, "Even out volume", "Quiet and loud songs play at a similar level. Changing it restarts the player for a moment.", 330.0);
-    if let Some(i) = choice(ui, "level", right, cy, &["Off", "Quiet", "Normal", "Loud"], app.set.leveling as usize) {
-        app.set.leveling = i as u8;
-        app.acts.push(Act::Tune);
-    }
-    let cy = row(ui, &mut y, "Crossfade", "The end of a song blends into the start of the next one. Changing it restarts the player for a moment.", 260.0);
-    let bar = rect(right - 200.0, cy - 2.0, 140.0, 4.0);
-    let (hot, drag) = ui.slide(id("crossfade"), bar, 12.0);
-    let v = drag.map_or(app.set.crossfade, |d| (d * 12.0).round() as u8);
-    slider(ui, bar, v as f32 / 12.0, hot);
-    ui.g.text_right(&if v == 0 { "Off".into() } else { format!("{v} s") }, 14.0, W::Regular, right, cy, WHITE);
-    if ui.i.released && drag.is_some() && v != app.set.crossfade {
-        app.set.crossfade = v;
-        app.acts.push(Act::Tune);
-    }
-    let cy = row(ui, &mut y, "Keep playing", "When a playlist or album ends, similar songs follow.", 80.0);
-    if toggle(ui, id("autoplay"), right, cy, app.set.autoplay) {
-        app.set.autoplay ^= true;
-        app.changed();
-    }
-    let cy = row(ui, &mut y, "Equalizer", "While it's off it costs nothing.", 80.0);
-    if toggle(ui, id("eq on"), right, cy, app.set.eq_on) {
-        app.set.eq_on ^= true;
-        app.acts.push(Act::Eq);
-    }
-    equalizer(app, ui, rect(x, y + 4.0, w, 300.0));
-    y += 312.0;
-    let cy = row(ui, &mut y, "Mono", "Both sides play the same, for a single earphone or hearing on one side.", 80.0);
-    if toggle(ui, id("mono"), right, cy, app.set.mono) {
-        app.set.mono ^= true;
-        app.acts.push(Act::Eq);
-    }
-
-    head(ui, &mut y, "Content");
-    let cy = row(ui, &mut y, "Allow explicit songs", "While it's off, songs marked E are greyed out and skipped in Rustify.", 80.0);
-    if toggle(ui, id("explicit"), right, cy, app.set.explicit) {
-        app.acts.push(Act::Explicit);
-    }
-    head(ui, &mut y, "Local files");
-    let cy = row(ui, &mut y, "Show music from this PC", "It gets its own place in your library, and files in your playlists play from here.", 80.0);
-    if toggle(ui, id("local on"), right, cy, app.set.local_on) {
-        app.set.local_on ^= true;
-        app.acts.push(Act::Rescan);
-    }
-    if app.set.local_on {
-        for (i, f) in app.set.folders.clone().iter().enumerate() {
-            let rr = rect(x, y, w, 40.0);
-            ui.g.round(rr, 4.0, RAISED);
-            ui.g.icon("folder", rect(x + 12.0, rr.cy() - 8.0, 16.0, 16.0), SUB);
-            ui.g.text(f, 14.0, W::Regular, x + 40.0, rr.cy(), w - 90.0, WHITE);
-            if ui.icon_btn(id(("folder x", i)), "close", right - 20.0, rr.cy(), 12.0, SUB, "Remove from Rustify").click {
-                app.acts.push(Act::DropFolder(i));
+    // the new look shows one part at a time
+    let only = ui.fresh.then_some(app.part);
+    if ui.fresh {
+        let mut cx = x;
+        for (i, name) in PARTS.iter().enumerate() {
+            if cx + ui.g.width(name, 14.0, W::Bold) + 24.0 > right + 1.0 {
+                (cx, y) = (x, y + 40.0);
             }
-            y += 46.0;
+            let (h, cw) = ui.chip(id(("part", i)), name, cx, y + 16.0, app.part == i, None, true);
+            if h.click {
+                app.acts.push(Act::Part(i));
+            }
+            cx += cw + 8.0;
         }
-        let (h, cw) = ui.chip(id("add folder"), "Add a folder", x, y + 20.0, true, None, true);
-        if h.click {
-            app.acts.push(Act::AddFolder);
-        }
-        if !app.set.folders.is_empty() && ui.chip(id("rescan"), "Look again", x + cw + 8.0, y + 20.0, false, None, true).0.click {
-            app.acts.push(Act::Rescan);
-        }
-        y += 48.0;
+        y += 32.0;
     }
+    let shown = |n: usize| only.is_none_or(|o| o == n);
+    if shown(0) {
+        head(ui, &mut y, "Account");
+        let face = rect(x, y, 48.0, 48.0);
+        let (user, pic) = (app.lib.user.clone(), app.lib.face.clone());
+        ui.pic(&pic, face, 24.0, 1.0);
+        ui.g.text(&user, 16.0, W::Bold, x + 64.0, face.cy(), w * 0.4, WHITE);
+        if let Some(i) = choice(ui, "account", right, face.cy(), &["Your account", "Log out"], 9) {
+            app.acts.push(if i == 0 { Act::Go(Route::Account) } else { Act::Logout });
+        }
+        y += 56.0;
 
-    head(ui, &mut y, "Display");
-    let cy = row(ui, &mut y, "Size of everything", "", 200.0);
-    let z = app.set.zoom;
-    if ui.icon_btn(id("zoom -"), "zoom_out", right - 104.0, cy, 18.0, SUB, "Smaller").click {
-        app.acts.push(Act::Zoom(z - 0.05));
+        let cy = row(ui, &mut y, "Import from the Spotify app", "Playlists, likes, pins, folders of local files, volume, volume levelling, crossfade and autostart. Its equalizer can't be read, so set that below.", 130.0);
+        if choice(ui, "import", right, cy, &["Import"], 9).is_some() {
+            app.acts.push(Act::Import);
+        }
     }
-    ui.g.text_mid(&format!("{:.0} %", z / 1.05 * 100.0), 14.0, W::Regular, right - 60.0, cy, WHITE);
-    if ui.icon_btn(id("zoom +"), "zoom_in", right - 16.0, cy, 18.0, SUB, "Bigger").click {
-        app.acts.push(Act::Zoom(z + 0.05));
-    }
-    let cy = row(ui, &mut y, "Your Library shows", "", 300.0);
-    if let Some(i) = choice(ui, "lib look", right, cy, &["List", "Compact", "Grid"], app.set.lib_view as usize) {
-        app.set.lib_view = i as u8;
-        app.changed();
-    }
-    let cy = row(ui, &mut y, "Movement", "Pages, menus and panels glide and fade. Off also saves a little power.", 80.0);
-    if toggle(ui, id("moves"), right, cy, !app.set.still) {
-        app.set.still ^= true;
-        app.changed();
-    }
-    let cy = row(ui, &mut y, "Size of the lyrics", "", 300.0);
-    const SIZES: [f32; 3] = [28.0, 36.0, 46.0];
-    if let Some(i) = choice(ui, "lyric size", right, cy, &["Small", "Medium", "Large"], SIZES.iter().position(|s| *s == app.set.lyrics_size).unwrap_or(9)) {
-        app.set.lyrics_size = SIZES[i];
-        app.changed();
-    }
-    let cy = row(ui, &mut y, "Cover colours behind the lyrics", "", 80.0);
-    if toggle(ui, id("ly blur"), right, cy, app.set.lyrics_blur) {
-        app.set.lyrics_blur ^= true;
-        app.changed();
-    }
-
-    head(ui, &mut y, "Rustify");
-    let cy = row(ui, &mut y, "Open when Windows starts", "", 80.0);
-    if toggle(ui, id("startup"), right, cy, app.set.startup) {
-        let on = !app.set.startup;
-        app.acts.push(Act::Startup(on));
-    }
-    let cy = row(ui, &mut y, "Keep playing when closed", "The X hides Rustify next to the clock. Right-click its icon there to quit.", 80.0);
-    if toggle(ui, id("tray"), right, cy, app.set.tray) {
-        app.set.tray ^= true;
-        app.changed();
-    }
-    let cy = row(ui, &mut y, "Space for saved covers", "Saved covers are why pages open without waiting.", 380.0);
-    const MB: [u32; 3] = [200, 400, 1000];
-    match choice(ui, "cache", right, cy, &["200 MB", "400 MB", "1 GB", "Delete now"], MB.iter().position(|m| *m == app.set.cache_mb).unwrap_or(9)) {
-        Some(3) => app.acts.push(Act::ClearCache),
-        Some(i) => {
-            app.set.cache_mb = MB[i];
+    if shown(1) {
+        head(ui, &mut y, "Sound");
+        let cy = row(ui, &mut y, "Even out volume", "Quiet and loud songs play at a similar level. Changing it restarts the player for a moment.", 330.0);
+        if let Some(i) = choice(ui, "level", right, cy, &["Off", "Quiet", "Normal", "Loud"], app.set.leveling as usize) {
+            app.set.leveling = i as u8;
+            app.acts.push(Act::Tune);
+        }
+        let cy = row(ui, &mut y, "Crossfade", "The end of a song blends into the start of the next one. Changing it restarts the player for a moment.", 260.0);
+        let bar = rect(right - 200.0, cy - 2.0, 140.0, 4.0);
+        let (hot, drag) = ui.slide(id("crossfade"), bar, 12.0);
+        let v = drag.map_or(app.set.crossfade, |d| (d * 12.0).round() as u8);
+        slider(ui, bar, v as f32 / 12.0, hot);
+        ui.g.text_right(&if v == 0 { "Off".into() } else { format!("{v} s") }, 14.0, W::Regular, right, cy, WHITE);
+        if ui.i.released && drag.is_some() && v != app.set.crossfade {
+            app.set.crossfade = v;
+            app.acts.push(Act::Tune);
+        }
+        let cy = row(ui, &mut y, "Keep playing", "When a playlist or album ends, similar songs follow.", 80.0);
+        if toggle(ui, id("autoplay"), right, cy, app.set.autoplay) {
+            app.set.autoplay ^= true;
             app.changed();
         }
-        None => {}
-    }
-    let cy = row(ui, &mut y, "Soloist, the player behind the sound", if app.player == Status::Ready { "Ready" } else { "Not ready yet" }, 180.0);
-    if choice(ui, "player", right, cy, &[if app.player == Status::Ready { "Use another key" } else { "Set up" }], 9).is_some() {
-        app.acts.push(if app.player == Status::Ready { Act::ForgetKey } else { Act::Go(Route::Setup) });
-    }
-    let cy = row(ui, &mut y, "Install updates by itself", "New versions are fetched in the background and start with the next restart. While it's off, a banner asks first.", 80.0);
-    if toggle(ui, id("auto update"), right, cy, app.set.auto_update) {
-        app.set.auto_update ^= true;
-        app.changed();
-        if app.set.auto_update && matches!(app.news, Some((_, Step::Out))) {
-            app.acts.push(Act::Update);
+        let cy = row(ui, &mut y, "Equalizer", "While it's off it costs nothing.", 80.0);
+        if toggle(ui, id("eq on"), right, cy, app.set.eq_on) {
+            app.set.eq_on ^= true;
+            app.acts.push(Act::Eq);
+        }
+        equalizer(app, ui, rect(x, y + 4.0, w, 300.0));
+        y += 312.0;
+        let cy = row(ui, &mut y, "Mono", "Both sides play the same, for a single earphone or hearing on one side.", 80.0);
+        if toggle(ui, id("mono"), right, cy, app.set.mono) {
+            app.set.mono ^= true;
+            app.acts.push(Act::Eq);
         }
     }
-    let cy = row(ui, &mut y, &format!("Version {}", env!("CARGO_PKG_VERSION")), "Made by fans. Rustify isn't made or approved by Spotify.", 180.0);
-    if choice(ui, "about", right, cy, &["Project page"], 9).is_some() {
-        app.acts.push(Act::Web("https://github.com/Erkanomv/Rustify"));
+    if shown(2) {
+        head(ui, &mut y, "Content");
+        let cy = row(ui, &mut y, "Allow explicit songs", "While it's off, songs marked E are greyed out and skipped in Rustify.", 80.0);
+        if toggle(ui, id("explicit"), right, cy, app.set.explicit) {
+            app.acts.push(Act::Explicit);
+        }
     }
-    head(ui, &mut y, "Keyboard shortcuts");
-    let half = (w - 24.0) / 2.0;
-    for (i, (keys, what)) in SHORTCUTS.iter().enumerate() {
-        let (kx, ky) = (x + (i % 2) as f32 * (half + 24.0), y + (i / 2) as f32 * 32.0 + 14.0);
-        ui.g.text(what, 14.0, W::Regular, kx, ky, half - 130.0, SUB);
-        let kw = ui.g.width(keys, 12.0, W::Bold) + 16.0;
-        ui.g.round(rect(kx + half - kw, ky - 11.0, kw, 22.0), 4.0, HILITE);
-        ui.g.text(keys, 12.0, W::Bold, kx + half - kw + 8.0, ky, kw, WHITE);
+    if shown(2) {
+        head(ui, &mut y, "Local files");
+        let cy = row(ui, &mut y, "Show music from this PC", "It gets its own place in your library, and files in your playlists play from here.", 80.0);
+        if toggle(ui, id("local on"), right, cy, app.set.local_on) {
+            app.set.local_on ^= true;
+            app.acts.push(Act::Rescan);
+        }
+        if app.set.local_on {
+            for (i, f) in app.set.folders.clone().iter().enumerate() {
+                let rr = rect(x, y, w, 40.0);
+                ui.g.round(rr, 4.0, RAISED);
+                ui.g.icon("folder", rect(x + 12.0, rr.cy() - 8.0, 16.0, 16.0), SUB);
+                ui.g.text(f, 14.0, W::Regular, x + 40.0, rr.cy(), w - 90.0, WHITE);
+                if ui.icon_btn(id(("folder x", i)), "close", right - 20.0, rr.cy(), 12.0, SUB, "Remove from Rustify").click {
+                    app.acts.push(Act::DropFolder(i));
+                }
+                y += 46.0;
+            }
+            let (h, cw) = ui.chip(id("add folder"), "Add a folder", x, y + 20.0, true, None, true);
+            if h.click {
+                app.acts.push(Act::AddFolder);
+            }
+            if !app.set.folders.is_empty() && ui.chip(id("rescan"), "Look again", x + cw + 8.0, y + 20.0, false, None, true).0.click {
+                app.acts.push(Act::Rescan);
+            }
+            y += 48.0;
+        }
     }
-    y += SHORTCUTS.len().div_ceil(2) as f32 * 32.0;
+    if shown(3) {
+        head(ui, &mut y, "Display");
+        let cy = row(ui, &mut y, "Size of everything", "", 200.0);
+        let z = app.set.zoom;
+        if ui.icon_btn(id("zoom -"), "zoom_out", right - 104.0, cy, 18.0, SUB, "Smaller").click {
+            app.acts.push(Act::Zoom(z - 0.05));
+        }
+        ui.g.text_mid(&format!("{:.0} %", z / 1.05 * 100.0), 14.0, W::Regular, right - 60.0, cy, WHITE);
+        if ui.icon_btn(id("zoom +"), "zoom_in", right - 16.0, cy, 18.0, SUB, "Bigger").click {
+            app.acts.push(Act::Zoom(z + 0.05));
+        }
+        let cy = row(ui, &mut y, "Your Library shows", "", 300.0);
+        if let Some(i) = choice(ui, "lib look", right, cy, &["List", "Compact", "Grid"], app.set.lib_view as usize) {
+            app.set.lib_view = i as u8;
+            app.changed();
+        }
+        let cy = row(ui, &mut y, "Movement", "Pages, menus and panels glide and fade. Off also saves a little power.", 80.0);
+        if toggle(ui, id("moves"), right, cy, !app.set.still) {
+            app.set.still ^= true;
+            app.changed();
+        }
+        let cy = row(ui, &mut y, "Size of the lyrics", "", 300.0);
+        const SIZES: [f32; 3] = [28.0, 36.0, 46.0];
+        if let Some(i) = choice(ui, "lyric size", right, cy, &["Small", "Medium", "Large"], SIZES.iter().position(|s| *s == app.set.lyrics_size).unwrap_or(9)) {
+            app.set.lyrics_size = SIZES[i];
+            app.changed();
+        }
+        let cy = row(ui, &mut y, "Blurred cover behind the lyrics", "", 80.0);
+        if toggle(ui, id("ly blur"), right, cy, app.set.lyrics_blur) {
+            app.set.lyrics_blur ^= true;
+            app.changed();
+        }
+    }
+    if shown(4) {
+        head(ui, &mut y, "Rustify");
+        let cy = row(ui, &mut y, "Open when Windows starts", "", 80.0);
+        if toggle(ui, id("startup"), right, cy, app.set.startup) {
+            let on = !app.set.startup;
+            app.acts.push(Act::Startup(on));
+        }
+        let cy = row(ui, &mut y, "Keep playing when closed", "The X hides Rustify next to the clock. Right-click its icon there to quit.", 80.0);
+        if toggle(ui, id("tray"), right, cy, app.set.tray) {
+            app.set.tray ^= true;
+            app.changed();
+        }
+        let cy = row(ui, &mut y, "Space for saved covers", "Saved covers are why pages open without waiting.", 380.0);
+        const MB: [u32; 3] = [200, 400, 1000];
+        match choice(ui, "cache", right, cy, &["200 MB", "400 MB", "1 GB", "Delete now"], MB.iter().position(|m| *m == app.set.cache_mb).unwrap_or(9)) {
+            Some(3) => app.acts.push(Act::ClearCache),
+            Some(i) => {
+                app.set.cache_mb = MB[i];
+                app.changed();
+            }
+            None => {}
+        }
+        let cy = row(ui, &mut y, "Soloist, the player behind the sound", if app.player == Status::Ready { "Ready" } else { "Not ready yet" }, 180.0);
+        if choice(ui, "player", right, cy, &[if app.player == Status::Ready { "Use another key" } else { "Set up" }], 9).is_some() {
+            app.acts.push(if app.player == Status::Ready { Act::ForgetKey } else { Act::Go(Route::Setup) });
+        }
+        let cy = row(ui, &mut y, "Install updates by itself", "New versions are fetched in the background and start with the next restart. While it's off, a banner asks first.", 80.0);
+        if toggle(ui, id("auto update"), right, cy, app.set.auto_update) {
+            app.set.auto_update ^= true;
+            app.changed();
+            if app.set.auto_update && matches!(app.news, Some((_, Step::Out))) {
+                app.acts.push(Act::Update);
+            }
+        }
+        let cy = row(ui, &mut y, &format!("Version {}", env!("CARGO_PKG_VERSION")), "Made by fans. Rustify isn't made or approved by Spotify.", 180.0);
+        if choice(ui, "about", right, cy, &["Project page"], 9).is_some() {
+            app.acts.push(Act::Web("https://github.com/Erkanomv/Rustify"));
+        }
+    }
+    if shown(5) {
+        head(ui, &mut y, "Keyboard shortcuts");
+        let half = (w - 24.0) / 2.0;
+        for (i, (keys, what)) in SHORTCUTS.iter().enumerate() {
+            let (kx, ky) = (x + (i % 2) as f32 * (half + 24.0), y + (i / 2) as f32 * 32.0 + 14.0);
+            ui.g.text(what, 14.0, W::Regular, kx, ky, half - 130.0, SUB);
+            let kw = ui.g.width(keys, 12.0, W::Bold) + 16.0;
+            ui.g.round(rect(kx + half - kw, ky - 11.0, kw, 22.0), 4.0, HILITE);
+            ui.g.text(keys, 12.0, W::Bold, kx + half - kw + 8.0, ky, kw, WHITE);
+        }
+        y += SHORTCUTS.len().div_ceil(2) as f32 * 32.0;
+    }
+    if shown(6) {
+        head(ui, &mut y, PARTS[6]);
+        let cy = row(ui, &mut y, "Use the new look", "Still being tried out. Switch it off here to get the usual layout back.", 80.0);
+        if toggle(ui, id("new look"), right, cy, ui.fresh) {
+            app.acts.push(Act::Classic(ui.fresh));
+        }
+        if ui.fresh {
+            let cy = row(ui, &mut y, "Moves with the music", "On the stage, which opens from the cover in the player.", 380.0);
+            if let Some(i) = choice(ui, "pulse", right, cy, &fresh::PULSES, app.set.pulse as usize) {
+                app.acts.push(Act::Pulse(i as u8));
+            }
+        }
+    }
     y += 40.0;
     if (y - start - app.settings_h).abs() > 0.5 {
         app.settings_h = y - start;
@@ -3955,6 +4109,7 @@ fn pick(app: &mut App, ui: &mut Ui, (w, h): (f32, f32), (x, y): (f32, f32), t: &
 
 fn menu(app: &mut App, ui: &mut Ui, w: f32, h: f32) {
     let Some(m) = app.menu.take() else { return };
+    ui.hush(); // the button that opened it would cover it with its tip
     let lead = if m.items.iter().any(|i| !i.1.is_empty()) { 40.0 } else { 12.0 }; // some menus have no icons
     let mw = m.items.iter().map(|i| ui.g.width(&i.0, 14.0, W::Regular)).fold(148.0, f32::max) + lead + 36.0;
     let tall = |a: &Act| if matches!(a, Act::Line) { 9.0 } else { 40.0 };

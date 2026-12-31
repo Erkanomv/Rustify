@@ -292,6 +292,12 @@ pub struct Settings {
     pub tray: bool,
     /// No gliding and fading.
     pub still: bool,
+    /// The look close to Spotify's instead of the new one.
+    pub classic: bool,
+    /// What moves with the music on the stage: 0 nothing, 1 bars, 2 a wave, 3 rays around the cover, 4 a cloud around it.
+    pub pulse: u8,
+    /// Beside the cover on the stage: 0 nothing, 1 the lyrics, 2 the queue.
+    pub stage: u8,
     /// New versions install themselves.
     pub auto_update: bool,
     /// The version whose banner was closed.
@@ -342,6 +348,9 @@ impl Default for Settings {
             explicit: true,
             tray: false,
             still: false,
+            classic: true,
+            pulse: 4,
+            stage: 1,
             auto_update: false,
             skip: String::new(),
             sorts: Default::default(),

@@ -177,7 +177,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Done_Impl {
 }
 
 /// The private copy of one program's sound.
-struct Copy_ {
+pub struct Copy_ {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     event: HANDLE,
@@ -193,7 +193,7 @@ impl Drop for Copy_ {
 }
 
 impl Copy_ {
-    fn open(pid: u32) -> Result<Copy_> {
+    pub fn open(pid: u32) -> Result<Copy_> {
         unsafe {
             let mut p = AUDIOCLIENT_ACTIVATION_PARAMS { ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, ..Default::default() };
             p.Anonymous.ProcessLoopbackParams = AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS { TargetProcessId: pid, ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE };
@@ -218,7 +218,7 @@ impl Copy_ {
         }
     }
 
-    fn read(&self, out: &mut Vec<f32>) -> Result<()> {
+    pub fn read(&self, out: &mut Vec<f32>) -> Result<()> {
         unsafe {
             while self.capture.GetNextPacketSize()? > 0 {
                 let (mut p, mut n, mut flags) = (std::ptr::null_mut(), 0, 0);

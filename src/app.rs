@@ -113,6 +113,16 @@ pub enum Act {
     LibOpen,
     Full,
     Mini,
+    /// Opens or closes the stage, the new look's large view of the song.
+    Stage,
+    /// What stands beside the cover on it.
+    Beside(u8),
+    /// Opens one part of the settings.
+    Part(usize),
+    Pulse(u8),
+    Classic(bool),
+    /// Pauses after this many minutes, 0 for never.
+    Sleep(u32),
     Quit,
     Zoom(f32),
     Minimize,
@@ -315,6 +325,14 @@ pub struct App {
     pub right_was: u8,
     /// Where the library ends and the right panel starts.
     pub panels: (f32, f32),
+    /// The stage is open.
+    pub stage: bool,
+    /// Where it grows from: the cover in the player.
+    pub stage_from: (f32, f32),
+    /// Which part of the settings the new look shows.
+    pub part: usize,
+    /// When the music pauses by itself.
+    pub sleep: Option<Instant>,
     pub account: Option<Account>,
     /// Closing really closes, even when the window otherwise only hides.
     pub quitting: bool,
@@ -438,6 +456,10 @@ impl App {
             seen: 0,
             right_was: 1,
             panels: (0.0, 0.0),
+            stage: false,
+            stage_from: (0.0, 0.0),
+            part: 0,
+            sleep: None,
             account: None,
             quitting: false,
             ideas: HashMap::new(),
@@ -563,6 +585,14 @@ impl App {
             Ev::Browse(t) => self.tiles = t,
             Ev::Credits(uri, c) => drop(self.credits.insert(uri, c)),
             Ev::Friends(f) => self.friends = Some(f),
+            // an older timer may still be running, only the time that counts now decides
+            Ev::Sleep if self.sleep.is_some_and(|t| t <= Instant::now()) => {
+                self.sleep = None;
+                if self.p.playing {
+                    self.acts.push(Act::Toggle);
+                }
+            }
+            Ev::Sleep => {}
             Ev::Open(uri) => self.acts.push(Act::Go(Route::Page(uri))),
             Ev::Jam(j) => self.jam = j,
             Ev::Update(n, step) => {
@@ -1065,7 +1095,12 @@ impl App {
     pub fn act(&mut self, a: Act, ui: &mut Ui) {
         self.menu = None;
         match a {
-            Act::Go(r) => self.go(r, ui),
+            Act::Go(Route::Lyrics) if !self.set.classic => (self.stage, self.set.stage) = (true, 1),
+            Act::Go(r) => {
+                self.stage = false;
+                self.go(r, ui)
+            }
+            Act::Back if self.stage => self.stage = false,
             Act::Back => self.here = self.here.saturating_sub(1),
             Act::Forward => self.here = (self.here + 1).min(self.history.len() - 1),
             Act::PlayList(uri) => {
@@ -1442,6 +1477,34 @@ impl App {
             Act::Right(v) => {
                 self.set.right = if self.set.right == v { 0 } else { v };
                 self.dirty_set = true;
+            }
+            Act::Stage => self.stage = !self.stage && self.p.cur.is_some(),
+            Act::Part(n) => {
+                self.part = n;
+                self.act(Act::Go(Route::Settings), ui);
+                ui.scroll_to(id(("main", self.here)), 0.0);
+            }
+            Act::Beside(v) => {
+                self.set.stage = v;
+                self.dirty_set = true;
+            }
+            Act::Pulse(v) => {
+                self.set.pulse = v;
+                self.dirty_set = true;
+            }
+            Act::Classic(on) => {
+                (self.set.classic, self.stage, self.part) = (on, false, 6); // the way back stays in sight
+                if *self.route() == Route::Lyrics {
+                    self.here = self.here.saturating_sub(1);
+                }
+                self.dirty_set = true;
+            }
+            Act::Sleep(min) => {
+                self.sleep = (min > 0).then(|| Instant::now() + std::time::Duration::from_secs(min as u64 * 60));
+                if min > 0 {
+                    self.send(Cmd::Sleep(min as u64 * 60));
+                }
+                self.say(&if min > 0 { format!("The music pauses in {min} minutes") } else { "Sleep timer off".into() });
             }
             Act::LibOpen => {
                 self.set.lib_open = !self.set.lib_open;

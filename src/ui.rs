@@ -65,6 +65,8 @@ pub struct Ui {
     pub g: Gfx,
     pub i: Input,
     pub dt: f32,
+    /// The time since the last picture as it really was, for what moves steadily.
+    pub span: f32,
     /// Something is still moving: draw another frame.
     pub more: bool,
     /// Seconds until something slow changes by itself (the time, a sung line).
@@ -80,6 +82,12 @@ pub struct Ui {
     anims: HashMap<u64, f32>,
     /// Nothing glides, for people who'd rather not have movement.
     pub still: bool,
+    /// The new look: soft shapes, a wavy line for the time.
+    pub fresh: bool,
+    /// Room kept free below what scrolls, for something that floats over it.
+    pub foot: f32,
+    /// Nothing reacts in here, because something else is drawn over it later in the same frame.
+    pub hole: Option<Rect>,
     scrolls: HashMap<u64, Scroll>,
     covers: Vec<Rect>,
     covers_next: Vec<Rect>,
@@ -104,6 +112,7 @@ impl Ui {
             g,
             i: Input::default(),
             dt: 0.0,
+            span: 0.0,
             more: false,
             wake: f32::MAX,
             cursor: Cursor::Arrow,
@@ -114,6 +123,9 @@ impl Ui {
             from: (0.0, 0.0),
             anims: HashMap::new(),
             still: false,
+            fresh: false,
+            foot: 0.0,
+            hole: None,
             scrolls: HashMap::new(),
             covers: vec![],
             covers_next: vec![],
@@ -165,7 +177,7 @@ impl Ui {
 
     pub fn over(&self, r: Rect) -> bool {
         let (x, y) = (self.i.x, self.i.y);
-        self.i.inside && r.has(x, y) && self.clips.last().is_none_or(|c| c.has(x, y)) && (self.top || !self.covers.iter().any(|c| c.has(x, y)))
+        self.i.inside && r.has(x, y) && self.hole.is_none_or(|h| !h.has(x, y)) && self.clips.last().is_none_or(|c| c.has(x, y)) && (self.top || !self.covers.iter().any(|c| c.has(x, y)))
     }
 
     pub fn hit(&mut self, id: u64, r: Rect) -> Hit {
@@ -258,7 +270,7 @@ impl Ui {
 
     /// Smooth wheel scrolling with Spotify's overlay scrollbar. Call `scrollbar` after the content with the same key.
     pub fn scroll(&mut self, key: u64, view: Rect, content: f32) -> f32 {
-        let max = (content - view.h).max(0.0);
+        let max = (content + self.foot - view.h).max(0.0);
         let wheel = if self.over(view) { std::mem::take(&mut self.i.wheel) } else { 0.0 };
         let s = self.scrolls.entry(key).or_default();
         s.target = (s.target - wheel * 100.0).clamp(0.0, max);
@@ -274,6 +286,7 @@ impl Ui {
     }
 
     pub fn scrollbar(&mut self, key: u64, view: Rect, content: f32) {
+        let content = content + self.foot;
         if content <= view.h + 1.0 {
             return;
         }
@@ -324,10 +337,43 @@ impl Ui {
         let t = self.ease(id((key, "glow")), if h.over { 1.0 } else { 0.0 }, 22.0);
         let k = if h.held { 1.0 } else { 1.0 + 0.04 * t };
         let c = if bg == RUST { RUST.mix(Color(0xff9560, 1.0), t) } else { bg };
-        self.g.circle(cx, cy, d / 2.0 * k, c.a(alpha));
+        if self.fresh {
+            // the large ones turn slowly while the music plays
+            let turn = self.turning(id((key, "turn")), d, 0.35, playing && d >= 40.0);
+            self.g.shape(if d >= 40.0 { Form::Cookie } else { Form::Sun }, cx, cy, d / 2.0 * k * 1.06, turn, c.a(alpha));
+        } else {
+            self.g.circle(cx, cy, d / 2.0 * k, c.a(alpha));
+        }
         let s = if d <= 32.0 { 16.0 } else { 24.0 } * k;
         self.g.icon(if playing { "pause" } else { "play" }, Rect::centered(cx, cy, s, s), BLACK.a(alpha));
         h
+    }
+
+    /// An angle that grows while `on`, by `speed` radians a second, and otherwise stays where it is. Something of `size` points
+    /// only needs as many pictures as move its edge.
+    pub fn turning(&mut self, key: u64, size: f32, speed: f32, on: bool) -> f32 {
+        let on = on && !self.still;
+        let v = self.anims.entry(key).or_insert(0.0);
+        if on {
+            *v = (*v + speed * self.span) % std::f32::consts::TAU;
+        }
+        let v = *v;
+        if on {
+            self.wake_in((1.0 / (size * speed)).clamp(1.0 / 30.0, 1.0 / 12.0));
+        }
+        v
+    }
+
+    /// A cover cut to a soft shape: its middle, its radius and how far it's turned.
+    pub fn shaped(&mut self, pic: &str, f: Form, at: (f32, f32, f32), turn: f32, alpha: f32) {
+        let (cx, cy, r) = at;
+        let ready = self.ready(pic, Rect::centered(cx, cy, r * 2.0, r * 2.0));
+        let best = self.px(Rect::centered(cx, cy, r * 2.0, r * 2.0));
+        let keys = std::iter::once(best).filter(|_| ready).chain(SIZES.into_iter().rev()).map(|s| pic_key(pic, s));
+        if pic.is_empty() || !keys.into_iter().any(|k| self.g.shape_pic(&k, f, at, turn, alpha)) {
+            self.g.shape(f, cx, cy, r, turn, Color(0x282828, alpha));
+            self.g.icon("note", Rect::centered(cx, cy, (r * 0.8).min(64.0), (r * 0.8).min(64.0)), Color(0x7f7f7f, alpha));
+        }
     }
 
     /// A pill button. Returns its width as well, so rows of them can flow.
@@ -437,6 +483,10 @@ impl Ui {
             self.tip_for = 0.0;
         }
         self.tip = Some((s.to_owned(), at));
+    }
+
+    pub fn hush(&mut self) {
+        self.tip = None;
     }
 
     fn draw_tip(&mut self) {

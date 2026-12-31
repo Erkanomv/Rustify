@@ -93,6 +93,24 @@ pub enum W {
     Black,
 }
 
+/// The soft shapes of the new look: how many bumps, and how deep they go.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Form {
+    Cookie,
+    Sun,
+    Flower,
+}
+
+impl Form {
+    fn waves(self) -> (f32, f32) {
+        match self {
+            Form::Cookie => (12.0, 0.045),
+            Form::Sun => (8.0, 0.09),
+            Form::Flower => (5.0, 0.17),
+        }
+    }
+}
+
 pub struct TextBlock {
     layout: IDWriteTextLayout,
     pub w: f32,
@@ -150,6 +168,9 @@ pub struct Gfx {
     frame: u64,
     pub scale: f32,
     pub size: (u32, u32),
+    /// How much rounder small corners are than in the classic look.
+    pub plump: f32,
+    forms: RefCell<HashMap<Form, ID2D1PathGeometry1>>,
 }
 
 static FONT: &[u8] = include_bytes!("../assets/Figtree.ttf");
@@ -219,6 +240,8 @@ impl Gfx {
                 frame: 0,
                 scale: 1.0,
                 size: (0, 0),
+                plump: 1.0,
+                forms: Default::default(),
             })
         }
     }
@@ -392,11 +415,17 @@ impl Gfx {
         unsafe { self.ctx.FillRectangle(&self.snap(r).d2d(), self.paint(c)) }
     }
 
+    fn soften(&self, radius: f32) -> f32 {
+        if radius <= 8.0 { radius * self.plump } else { radius }
+    }
+
     pub fn round(&self, r: Rect, radius: f32, c: Color) {
+        let radius = self.soften(radius);
         unsafe { self.ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius }, self.paint(c)) }
     }
 
     pub fn outline(&self, r: Rect, radius: f32, width: f32, c: Color) {
+        let radius = self.soften(radius);
         let r = r.grow(-width / 2.0);
         let radius = (radius - width / 2.0).max(0.0);
         unsafe { self.ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius }, self.paint(c), width, None) }
@@ -413,6 +442,7 @@ impl Gfx {
     }
 
     pub fn blend(&self, r: Rect, radius: f32, from: (f32, f32), to: (f32, f32), stops: &[(f32, Color)]) {
+        let radius = self.soften(radius);
         let mut ready = self.blends.borrow_mut();
         if ready.len() > 64 {
             ready.clear();
@@ -467,6 +497,133 @@ impl Gfx {
         }
     }
 
+    // ---------- soft shapes and waves, for the new look ----------
+
+    /// One of the shapes with a radius of 100, made once.
+    fn form(&self, f: Form) -> Option<ID2D1PathGeometry1> {
+        if let Some(g) = self.forms.borrow().get(&f) {
+            return Some(g.clone());
+        }
+        let (n, deep) = f.waves();
+        let pts: Vec<_> = (0..360)
+            .map(|i| {
+                let t = (i as f32).to_radians();
+                let r = 100.0 * (1.0 - deep + deep * (n * t).cos());
+                (r * t.cos(), r * t.sin())
+            })
+            .collect();
+        let g = self.closed(&pts).ok()?;
+        self.forms.borrow_mut().insert(f, g.clone());
+        Some(g)
+    }
+
+    fn closed(&self, pts: &[(f32, f32)]) -> Result<ID2D1PathGeometry1> {
+        unsafe {
+            let g = self.factory.CreatePathGeometry()?;
+            let sink = g.Open()?;
+            let pts: Vec<_> = pts.iter().map(|p| Vector2 { X: p.0, Y: p.1 }).collect();
+            sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&pts[1..]);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            Ok(g)
+        }
+    }
+
+    /// Where a shape sits: `radius` in points, turned by `turn` radians.
+    fn placed(cx: f32, cy: f32, radius: f32, turn: f32) -> Matrix3x2 {
+        let (s, c) = turn.sin_cos();
+        let k = radius / 100.0;
+        Matrix3x2 { M11: c * k, M12: s * k, M21: -s * k, M22: c * k, M31: cx, M32: cy }
+    }
+
+    pub fn shape(&self, f: Form, cx: f32, cy: f32, radius: f32, turn: f32, c: Color) {
+        let Some(g) = self.form(f) else { return };
+        unsafe {
+            let mut old = Matrix3x2::default();
+            self.ctx.GetTransform(&mut old);
+            self.ctx.SetTransform(&Self::placed(cx, cy, radius, turn));
+            self.ctx.FillGeometry(&g, self.paint(c), None);
+            self.ctx.SetTransform(&old);
+        }
+    }
+
+    /// A picture cut to a shape. The shape turns, the picture stays upright.
+    pub fn shape_pic(&mut self, key: &str, f: Form, (cx, cy, radius): (f32, f32, f32), turn: f32, alpha: f32) -> bool {
+        let Some(g) = self.form(f) else { return false };
+        let Some(p) = self.pics.get_mut(key) else { return false };
+        p.used = self.frame;
+        unsafe {
+            let sz = p.bmp.GetSize();
+            // undoes the shape's own turn and size
+            let k = 200.0 / sz.width.min(sz.height);
+            let (s, c) = (-turn).sin_cos();
+            let (hx, hy) = (sz.width * k / 2.0, sz.height * k / 2.0);
+            let m = Matrix3x2 { M11: c * k, M12: s * k, M21: -s * k, M22: c * k, M31: -hx * c + hy * s, M32: -hx * s - hy * c };
+            let bp = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR };
+            let Ok(b) = self.ctx.CreateBitmapBrush(&p.bmp, Some(&bp), Some(&D2D1_BRUSH_PROPERTIES { opacity: alpha, transform: m })) else { return false };
+            let mut old = Matrix3x2::default();
+            self.ctx.GetTransform(&mut old);
+            self.ctx.SetTransform(&Self::placed(cx, cy, radius, turn));
+            self.ctx.FillGeometry(&g, &b, None);
+            self.ctx.SetTransform(&old);
+        }
+        true
+    }
+
+    /// Until `unfade`, only what lies inside the shape shows. For transitions.
+    pub fn mask(&self, f: Form, cx: f32, cy: f32, radius: f32, turn: f32) {
+        let mut p = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: rect(cx - radius, cy - radius, 2.0 * radius, 2.0 * radius).d2d(),
+            geometricMask: ManuallyDrop::new(self.form(f).and_then(|g| g.cast().ok())),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Self::placed(cx, cy, radius, turn),
+            opacity: 1.0,
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe {
+            self.ctx.PushLayer(&p, None);
+            ManuallyDrop::drop(&mut p.geometricMask);
+        }
+    }
+
+    /// Fills a closed outline given as points close to each other.
+    pub fn blob(&self, pts: &[(f32, f32)], c: Color) {
+        if let Ok(g) = self.closed(pts) {
+            unsafe { self.ctx.FillGeometry(&g, self.paint(c), None) }
+        }
+    }
+
+    /// A line with round ends that swings `high` up and down.
+    pub fn wave(&self, x0: f32, x1: f32, y: f32, high: f32, phase: f32, width: f32, c: Color) {
+        const LONG: f32 = 22.0;
+        if x1 - x0 < 0.5 {
+            return;
+        }
+        let n = ((x1 - x0) / 1.5).ceil() as usize;
+        let at = |i: usize| {
+            let x = x0 + (x1 - x0) * i as f32 / n as f32;
+            // flat where it begins and ends
+            let edge = ((x - x0).min(x1 - x) / 8.0).min(1.0);
+            Vector2 { X: x, Y: y + high * edge * ((x - x0) / LONG * std::f32::consts::TAU + phase).sin() }
+        };
+        unsafe {
+            let made = || -> Result<_> {
+                let g = self.factory.CreatePathGeometry()?;
+                let sink = g.Open()?;
+                sink.BeginFigure(at(0), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLines(&(1..=n).map(at).collect::<Vec<_>>());
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                sink.Close()?;
+                Ok(g)
+            };
+            if let Ok(g) = made() {
+                self.ctx.DrawGeometry(&g, self.paint(c), width, &self.stroke_style);
+            }
+        }
+    }
+
     pub fn clip(&self, r: Rect) {
         unsafe { self.ctx.PushAxisAlignedClip(&self.snap(r).d2d(), D2D1_ANTIALIAS_MODE_ALIASED) }
     }
@@ -495,6 +652,7 @@ impl Gfx {
 
     /// Paints over a panel's four corners from outside, so whatever scrolled under them looks rounded.
     pub fn corners(&self, r: Rect, radius: f32, c: Color) {
+        let radius = self.soften(radius);
         let mut ready = self.corner.borrow_mut();
         let shape = match ready.entry(radius.to_bits()) {
             Entry::Occupied(e) => e.into_mut(),
@@ -533,7 +691,7 @@ impl Gfx {
 
     pub fn shadow(&mut self, r: Rect, radius: f32, blur: f32, dy: f32, alpha: f32) {
         let k = |v: f32| (v * self.scale).round() as i32;
-        let key = (k(r.w), k(r.h), k(radius), k(blur));
+        let key = (k(r.w), k(r.h), k(self.soften(radius)), k(blur));
         if let Some(s) = self.shadows.get(&key) {
             let d = rect(r.x - s.pad, r.y - s.pad + dy, r.w + 2.0 * s.pad, r.h + 2.0 * s.pad);
             unsafe { self.ctx.DrawBitmap(&s.bmp, Some(&d.d2d()), alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None) };
@@ -592,7 +750,7 @@ impl Gfx {
             self.ctx.Flush(None, None)?; // the blur reads it, so it has to be finished
             let fx = self.ctx.CreateEffect(&CLSID_D2D1GaussianBlur)?;
             fx.SetInput(0, &small, true);
-            fx.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &14.0f32.to_le_bytes())?;
+            fx.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &3.4f32.to_le_bytes())?;
             fx.SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &(D2D1_BORDER_MODE_HARD.0 as u32).to_le_bytes())?;
             self.ctx.SetTarget(&out);
             self.ctx.Clear(Some(&BLACK.d2d()));
@@ -783,6 +941,7 @@ impl Gfx {
 
     /// Draws a picture cropped to fill `r`. Returns how long ago it arrived, or None if it isn't here yet.
     pub fn pic(&mut self, key: &str, r: Rect, radius: f32, alpha: f32) -> Option<f32> {
+        let radius = self.soften(radius);
         let p = self.pics.get_mut(key)?;
         p.used = self.frame;
         unsafe {

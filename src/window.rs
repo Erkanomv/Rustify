@@ -62,6 +62,7 @@ impl State {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32();
         self.last = now;
+        self.ui.span = dt.min(0.15);
         // the first frame after a rest counts as one refresh, not as the whole rest
         let dt = if self.ui.more { dt.min(0.05) } else { 1.0 / 60.0 };
         self.due = self.due.saturating_sub(1);
@@ -145,6 +146,7 @@ impl State {
                         app.sel = Default::default();
                         continue;
                     }
+                    Key::Esc if app.stage && !app.full && app.menu.is_none() && app.sheet.is_none() => Act::Stage,
                     Key::Esc if app.full && app.menu.is_none() && app.sheet.is_none() => Act::Full,
                     _ => continue,
                 };
@@ -184,6 +186,8 @@ pub fn shot(args: &[String]) -> Result<()> {
     g.attach_offscreen(w as u32, h as u32)?;
     let real = args.iter().any(|a| a == "--real");
     let mut st = state(g, !real, || {});
+    st.app.set.classic = !args.iter().any(|a| a == "--new");
+    st.app.part = opt("--part", "0").parse().unwrap_or(0);
     st.app.set.lib_open = opt("--lib", "open") == "open";
     st.app.set.right = opt("--right", "1").parse().unwrap_or(1);
     let (x, y) = pair(opt("--at", ""), ',');
@@ -191,7 +195,7 @@ pub fn shot(args: &[String]) -> Result<()> {
     let view = opt("--view", "playlist");
     let scroll: f32 = opt("--scroll", "0").parse().unwrap_or(0.0);
     let beside: f32 = opt("--beside", "0").parse().unwrap_or(0.0);
-    for n in 0..70 {
+    for n in 0..opt("--frames", "70").parse().unwrap_or(70) {
         std::thread::sleep(Duration::from_millis(if real { 200 } else { 4 })); // real pages come over the network
         match n {
             10 => {
@@ -241,11 +245,21 @@ pub fn shot(args: &[String]) -> Result<()> {
                         }
                     }
                     "jam" => acts.push(Act::Jam(opt("--start", "yes") == "yes")),
-                    "banner" => acts.push(u("playlist:demo0")),
+                    "banner" => {
+                        acts.push(u("playlist:demo0"));
+                        let mut n = crate::update::News::default();
+                        n.version = "9.9.9".into();
+                        st.app.news = Some((n, crate::update::Step::Out));
+                    }
                     "custom" => st.app.lib_drag = Some("spotify:playlist:demo6".into()),
                     "sort" => st.app.sort_menu = Some((300.0, 180.0, true)),
                     "search" => acts.push(Act::Go(Route::Search(opt("--find", "ar")))),
                     "lyrics" => acts.push(Act::Go(Route::Lyrics)),
+                    "stage" => {
+                        st.app.set.pulse = opt("--pulse", "4").parse().unwrap_or(4);
+                        st.app.set.stage = opt("--beside", "1").parse().unwrap_or(1);
+                        st.app.stage = true;
+                    }
                     "full" => st.app.full = true,
                     "mini" => st.app.mini = true,
                     "login" => (st.app.demo, st.app.need_login) = (false, true),
@@ -282,7 +296,18 @@ pub fn shot(args: &[String]) -> Result<()> {
             _ => {}
         }
         if real {
-            st.app.lib.face.clear(); // these pictures get shown around
+            // these pictures get shown around
+            let app = &mut st.app;
+            app.lib.face.clear();
+            let me = std::mem::replace(&mut app.lib.user, "You".into());
+            app.lib.items.iter_mut().filter(|i| i.owner == me).for_each(|i| i.owner = "You".into());
+            for p in app.pages.values_mut() {
+                if let Page::List(l) = p
+                    && l.owner.uri == app.lib.me
+                {
+                    l.owner.name = "You".into();
+                }
+            }
         }
         st.ui.more = false;
         st.frame()?;
@@ -1039,11 +1064,21 @@ mod tests {
 
     #[test]
     fn hovering_never_moves_the_panels() {
+        hovering(false)
+    }
+
+    #[test]
+    fn hovering_never_moves_the_classic_panels() {
+        hovering(true)
+    }
+
+    fn hovering(classic: bool) {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         }
         let mut st = state(Gfx::new().unwrap(), true, || {});
         st.ui.g.attach_offscreen(1370, 835).unwrap();
+        st.app.set.classic = classic;
         for (lib, right) in [(true, 1), (false, 1), (false, 0), (true, 0)] {
             (st.app.set.lib_open, st.app.set.right) = (lib, right);
             // until they have slid into place
@@ -1104,6 +1139,11 @@ mod tests {
                 times.push(t.elapsed().as_secs_f32() * 1000.0);
                 st.app.win.clear(); // no real window, no real clipboard
                 st.app.full = n % 500 > 480;
+                if n % 250 == 0 {
+                    // both looks take turns, and the new one's stage opens now and then
+                    st.app.set.classic = n % 500 == 250;
+                    (st.app.stage, st.app.set.stage, st.app.set.pulse) = (n % 1000 == 500, (n / 500 % 3) as u8, (n / 500 % 5) as u8);
+                }
                 st.app.mini = (460..470).contains(&(n % 500));
                 seen.insert(std::mem::discriminant(st.app.route()));
             }

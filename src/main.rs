@@ -7,6 +7,7 @@ mod gfx;
 mod icons;
 mod model;
 mod player;
+mod pulse;
 mod smtc;
 mod sound;
 mod stats;
