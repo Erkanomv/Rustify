@@ -449,8 +449,9 @@ pub const SLACK: i64 = 15_000;
 /// Works out how long each song was heard. `starts` is Spotify's log, with every play but only its beginning; `ends` is the list of
 /// recent plays, which knows when the latest play of a song in each session ended. Both are in order.
 ///
-/// A song on repeat is in the log only once, so the time until the next one tells how often it ran. A little more time than that was
-/// a pause, and the phone counts a song that went on after one as played twice.
+/// A song on repeat is in the log only once, so the time until the next one tells how often it ran. Neither is a song that was started
+/// again with nothing in between, so a little more time than its length counts as a second play.
+/// shortcut: a plain pause looks the same, seen on two songs only; ask the live player state if the counts come out too high.
 pub fn work_out(starts: &[(i64, Arc<Track>)], ends: &[(i64, Arc<Track>)]) -> Vec<Play> {
     let mut out = vec![];
     for (i, (start, t)) in starts.iter().enumerate() {
