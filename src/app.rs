@@ -469,8 +469,8 @@ impl App {
             Ev::Open(uri) => self.acts.push(Act::Go(Route::Page(uri))),
             Ev::Jam(j) => self.jam = j,
             Ev::Update(n, step) => {
-                if step == Step::Out && self.news.as_ref().is_some_and(|x| x.0 == n) {
-                    return; // already on it
+                if step == Step::Out && self.news.as_ref().is_some_and(|x| x.0 == n || matches!(x.1, Step::Getting | Step::Ready)) {
+                    return; // already on it, or one is waiting for the restart
                 }
                 if step == Step::Out && self.set.auto_update {
                     self.send(Cmd::Update(n.clone()));

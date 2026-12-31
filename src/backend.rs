@@ -216,7 +216,7 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
         async move {
             block_in_place(crate::update::tidy);
             loop {
-                let mut wait = 3600;
+                let mut wait = 600;
                 match crate::update::look(&b.http, env!("CARGO_PKG_VERSION")).await {
                     Ok(Some(n)) => b.say(Ev::Update(n, Step::Out)),
                     Ok(None) => {}
@@ -397,6 +397,8 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
                 }
             })),
             Cmd::Update(n) => drop(rt.spawn(async move {
+                // the banner may have been up for a while
+                let n = crate::update::look(&b.http, env!("CARGO_PKG_VERSION")).await.ok().flatten().unwrap_or(n);
                 b.say(Ev::Update(n.clone(), Step::Getting));
                 let r = crate::update::install(&b.http, &n).await;
                 if let Err(e) = &r {
