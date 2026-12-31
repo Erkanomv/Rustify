@@ -88,6 +88,8 @@ pub enum Cmd {
     Eq(bool, [f32; 6]),
     Tune(Tune),
     PickFolder,
+    /// Asks for the listening history Spotify sent and reads it.
+    History,
     Scan(Vec<String>),
     Startup(bool),
     ClearCache,
@@ -138,6 +140,7 @@ pub enum Ev {
     Missing(String),
     More(String, Vec<Arc<Track>>),
     Say(String),
+    History(Box<crate::stats::Stats>),
 }
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -251,8 +254,16 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
             Cmd::Eq(on, db) => drop(sound.send(S::Eq(on, db))),
             Cmd::Tune(n) => b.player.send(Do::Tune(n)),
             Cmd::PickFolder => drop(std::thread::spawn(move || {
-                if let Some(f) = pick_folder() {
+                if let Some(f) = pick(true) {
                     b.say(Ev::Folder(f));
+                }
+            })),
+            Cmd::History => drop(rt.spawn(async move {
+                let Ok(Some(path)) = tokio::task::spawn_blocking(|| pick(false)).await else { return };
+                b.say(Ev::Say("Reading your listening history...".into()));
+                match b.history(path).await {
+                    Some(s) => b.say(Ev::History(Box::new(s))),
+                    None => b.say(Ev::Say("There's no extended streaming history in that file".into())),
                 }
             })),
             Cmd::Scan(folders) => drop(rt.spawn_blocking(move || {
@@ -584,6 +595,30 @@ impl Back {
         }
         let known = self.tracks.lock().unwrap();
         Ok(uris.iter().filter_map(|u| known.get(u).cloned()).collect())
+    }
+
+    /// Spotify's ZIP, or one of the files from it with its neighbours.
+    async fn history(&self, path: String) -> Option<crate::stats::Stats> {
+        use crate::stats::{Stats, is_history, local_day, unzip};
+        let read = move || {
+            let path = std::path::Path::new(&path);
+            let files = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+                unzip(&std::fs::read(path).ok()?)
+            } else {
+                std::fs::read_dir(path.parent()?).ok()?.flatten().filter(|f| is_history(&f.file_name().to_string_lossy())).filter_map(|f| std::fs::read(f.path()).ok()).collect()
+            };
+            Stats::read(&files, local_day)
+        };
+        let mut s = tokio::task::spawn_blocking(read).await.ok()??;
+        // the log only has names; covers and artist pages come from Spotify
+        let uris: Vec<String> = s.weeks.iter().flat_map(|w| &w.songs).map(|h| h.track.uri.clone()).collect::<HashSet<_>>().into_iter().collect();
+        let full: HashMap<String, Arc<Track>> = self.tracks(&uris).await.unwrap_or_default().into_iter().map(|t| (t.uri.clone(), t)).collect();
+        for h in s.weeks.iter_mut().flat_map(|w| &mut w.songs) {
+            if let Some(t) = full.get(&h.track.uri) {
+                h.track = t.clone();
+            }
+        }
+        Some(s)
     }
 
     /// First the copy on disk, then the fresh version over it.
@@ -1165,14 +1200,18 @@ fn read_prefs(s: &str) -> Prefs {
     }
 }
 
-/// Windows' own window for choosing a folder.
-fn pick_folder() -> Option<String> {
+/// Windows' own window for choosing a folder, or Spotify's history file.
+fn pick(folder: bool) -> Option<String> {
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::*;
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        d.SetOptions(d.GetOptions().ok()? | FOS_FORCEFILESYSTEM | if folder { FOS_PICKFOLDERS } else { Default::default() }).ok()?;
+        if !folder {
+            use windows::core::w;
+            d.SetFileTypes(&[Common::COMDLG_FILTERSPEC { pszName: w!("Spotify's ZIP or JSON files"), pszSpec: w!("*.zip;*.json") }]).ok()?;
+        }
         d.Show(Some(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow())).ok()?;
         let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         let s = p.to_string().ok();

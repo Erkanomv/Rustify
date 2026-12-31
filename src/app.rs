@@ -71,6 +71,7 @@ pub enum Act {
     /// The equalizer was changed; it's in the settings already.
     Eq,
     AddFolder,
+    History,
     DropFolder(usize),
     Rescan,
     Startup(bool),
@@ -656,6 +657,11 @@ impl App {
             }
             Ev::Art(uri, bytes) => self.art = Some((uri, bytes)),
             Ev::Say(s) => self.say(&s),
+            Ev::History(s) => {
+                self.stats.take_over(*s);
+                self.send(Cmd::SaveStats(Box::new(self.stats.clone())));
+                self.say("These are your real numbers now");
+            }
             Ev::Soloist(_) => {} // the backend keeps that one
         }
     }
@@ -1149,6 +1155,7 @@ impl App {
                 self.send(Cmd::Eq(self.set.eq_on, self.set.eq));
             }
             Act::AddFolder => self.send(Cmd::PickFolder),
+            Act::History => self.send(Cmd::History),
             Act::DropFolder(i) => {
                 if i < self.set.folders.len() {
                     self.set.folders.remove(i);

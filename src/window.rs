@@ -204,6 +204,10 @@ pub fn shot(args: &[String]) -> Result<()> {
                             _ => Status::Working("Starting the player"),
                         };
                     }
+                    "nostats" => {
+                        st.app.stats = Default::default();
+                        acts.push(Act::Go(Route::Stats(None)));
+                    }
                     "stats" => acts.push(Act::Go(Route::Stats(None))),
                     "browse" => acts.push(Act::Go(Route::Browse)),
                     "settings" => {

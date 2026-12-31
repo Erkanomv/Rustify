@@ -2373,53 +2373,58 @@ fn stats(app: &mut App, ui: &mut Ui, r: Rect, week: Option<i32>) {
     y += 52.0;
 
     let (songs, artists) = (wk.top(), wk.artists());
-    // three cards
-    let cw = (w - 32.0) / 3.0;
-    let side = (cw - 32.0).min(208.0);
-    let ch = side + 92.0;
-    let card = |ui: &mut Ui, i: usize, head: &str| {
-        let b = rect(x + i as f32 * (cw + 16.0), y, cw, ch);
-        let h = ui.hit(id(("stat", i)), b);
-        ui.g.round(b, 8.0, if h.over && i > 0 { HILITE } else { RAISED });
-        ui.g.text(head, 14.0, W::Regular, b.x + 16.0, b.y + 24.0, cw - 32.0, SUB);
-        (b, h.click)
-    };
-    let (b, _) = card(ui, 0, "Minutes listened");
-    ui.g.text(&grouped(wk.ms() / 60_000), 56.0, W::Black, b.x + 14.0, b.y + 68.0, cw - 28.0, WHITE);
-    let most = wk.days.iter().copied().max().unwrap_or(0).max(1) as f32;
-    let (slot, foot) = ((cw - 32.0) / 7.0, b.bottom() - 34.0);
-    let tall = (foot - b.y - 116.0).max(20.0);
-    for (i, ms) in wk.days.iter().enumerate() {
-        let day = monday + i as i32;
-        let cx = b.x + 16.0 + slot * (i as f32 + 0.5);
-        let h = (tall * *ms as f32 / most).max(3.0);
-        let bw = (slot * 0.62).min(26.0);
-        let c = if day == crate::stats::today() { RUST } else if *ms > 0 { WHITE.a(0.75) } else { WHITE.a(0.15) };
-        ui.g.round(rect(cx - bw / 2.0, foot - h, bw, h), (bw / 2.0).min(h / 2.0).min(4.0), c);
-        ui.g.text_mid(["M", "T", "W", "T", "F", "S", "S"][i], 12.0, W::Regular, cx, foot + 16.0, SUB);
-        let area = rect(cx - slot / 2.0, foot - tall, slot, tall + 28.0);
-        if ui.over(area) {
-            ui.tip(id(("day", i)), &minutes(*ms), area);
-        }
+    // three cards, or how to fill them
+    if app.stats.real == 0 {
+        y += real_numbers(app, ui, x, y, w) + 32.0;
     }
-    let (b, click) = card(ui, 1, "Top artist");
-    if let Some((a, _)) = artists.first() {
-        ui.g.text(&a.name, 22.0, W::Bold, b.x + 16.0, b.y + 52.0, cw - 32.0, WHITE);
-        let c = rect(b.cx() - side / 2.0, b.y + 76.0, side, side);
-        artist_pic(app, ui, a, c);
-        if click && !a.uri.is_empty() {
-            app.acts.push(Act::Go(Route::Page(a.uri.clone())));
+    if !songs.is_empty() {
+        let cw = (w - 32.0) / 3.0;
+        let side = (cw - 32.0).min(208.0);
+        let ch = side + 92.0;
+        let card = |ui: &mut Ui, i: usize, head: &str| {
+            let b = rect(x + i as f32 * (cw + 16.0), y, cw, ch);
+            let h = ui.hit(id(("stat", i)), b);
+            ui.g.round(b, 8.0, if h.over && i > 0 { HILITE } else { RAISED });
+            ui.g.text(head, 14.0, W::Regular, b.x + 16.0, b.y + 24.0, cw - 32.0, SUB);
+            (b, h.click)
+        };
+        let (b, _) = card(ui, 0, "Minutes listened");
+        ui.g.text(&grouped(wk.ms() / 60_000), 56.0, W::Black, b.x + 14.0, b.y + 68.0, cw - 28.0, WHITE);
+        let most = wk.days.iter().copied().max().unwrap_or(0).max(1) as f32;
+        let (slot, foot) = ((cw - 32.0) / 7.0, b.bottom() - 34.0);
+        let tall = (foot - b.y - 116.0).max(20.0);
+        for (i, ms) in wk.days.iter().enumerate() {
+            let day = monday + i as i32;
+            let cx = b.x + 16.0 + slot * (i as f32 + 0.5);
+            let h = (tall * *ms as f32 / most).max(3.0);
+            let bw = (slot * 0.62).min(26.0);
+            let c = if day == crate::stats::today() { RUST } else if *ms > 0 { WHITE.a(0.75) } else { WHITE.a(0.15) };
+            ui.g.round(rect(cx - bw / 2.0, foot - h, bw, h), (bw / 2.0).min(h / 2.0).min(4.0), c);
+            ui.g.text_mid(["M", "T", "W", "T", "F", "S", "S"][i], 12.0, W::Regular, cx, foot + 16.0, SUB);
+            let area = rect(cx - slot / 2.0, foot - tall, slot, tall + 28.0);
+            if ui.over(area) {
+                ui.tip(id(("day", i)), &minutes(*ms), area);
+            }
         }
-    }
-    let (b, click) = card(ui, 2, "Top song");
-    if let Some(s) = songs.first() {
-        ui.g.text(&s.track.title, 22.0, W::Bold, b.x + 16.0, b.y + 52.0, cw - 32.0, WHITE);
-        ui.pic(&s.track.cover, rect(b.cx() - side / 2.0, b.y + 76.0, side, side), 4.0, 1.0);
-        if click {
-            app.acts.push(Act::Go(Route::Page(s.track.album.uri.clone())));
+        let (b, click) = card(ui, 1, "Top artist");
+        if let Some((a, _)) = artists.first() {
+            ui.g.text(&a.name, 22.0, W::Bold, b.x + 16.0, b.y + 52.0, cw - 32.0, WHITE);
+            let c = rect(b.cx() - side / 2.0, b.y + 76.0, side, side);
+            artist_pic(app, ui, a, c);
+            if click && !a.uri.is_empty() {
+                app.acts.push(Act::Go(Route::Page(a.uri.clone())));
+            }
         }
+        let (b, click) = card(ui, 2, "Top song");
+        if let Some(s) = songs.first() {
+            ui.g.text(&s.track.title, 22.0, W::Bold, b.x + 16.0, b.y + 52.0, cw - 32.0, WHITE);
+            ui.pic(&s.track.cover, rect(b.cx() - side / 2.0, b.y + 76.0, side, side), 4.0, 1.0);
+            if click && !s.track.album.uri.is_empty() {
+                app.acts.push(Act::Go(Route::Page(s.track.album.uri.clone())));
+            }
+        }
+        y += ch + 40.0;
     }
-    y += ch + 40.0;
 
     if songs.is_empty() {
         ui.g.text("Songs you play for half a minute or longer show up here.", 16.0, W::Regular, x, y, w, SUB);
@@ -2491,7 +2496,14 @@ fn stats(app: &mut App, ui: &mut Ui, r: Rect, week: Option<i32>) {
             }
         }
     }
-    let since = if app.stats.weeks.is_empty() { "Rustify starts counting with the next song you play.".into() } else { format!("Counted by Rustify on this PC since {}. Your phone also counts what you play elsewhere.", crate::stats::day_name(app.stats.since)) };
+    let since = if app.stats.real > 0 {
+        let to = crate::stats::day_name(crate::stats::local_day(app.stats.real));
+        if ui.link(id("newer log"), "Read a newer file", 14.0, W::Bold, x, y + 8.0, 200.0, SUB).0.click {
+            app.acts.push(Act::History);
+        }
+        y += 32.0;
+        format!("Spotify's own log of every device until {to}. After that, what you play in Rustify on this PC, until you read a newer file.")
+    } else if app.stats.weeks.is_empty() { "Rustify starts counting with the next song you play.".into() } else { format!("Counted by Rustify on this PC since {}. Your phone also counts what you play elsewhere.", crate::stats::day_name(app.stats.since)) };
     let t = ui.g.block(&since, 13.0, W::Regular, w, 0);
     ui.g.draw_block(&t, x, y + 8.0, Color(0x7c7c7c, 1.0));
     y += t.h + 48.0;
@@ -2499,6 +2511,24 @@ fn stats(app: &mut App, ui: &mut Ui, r: Rect, week: Option<i32>) {
     ui.more |= (tall - app.stats_h).abs() > 0.5;
     app.stats_h = tall;
     ui.scrollbar(key, r, tall);
+}
+
+/// Tells how to get the plays Spotify has written down itself. Returns the height.
+fn real_numbers(app: &mut App, ui: &mut Ui, x: f32, y: f32, w: f32) -> f32 {
+    let t = ui.g.block("Spotify keeps a log of every song you played, on every device and to the millisecond. Ask for your extended streaming history, and when Spotify's email comes, open the ZIP here. Your past weeks then show up with their real numbers. The file stays on this PC.", 14.0, W::Regular, w - 48.0, 0);
+    let b = rect(x, y, w, 64.0 + t.h + 72.0);
+    ui.g.round(b, 8.0, RAISED);
+    ui.g.text("Get your real numbers from Spotify", 20.0, W::Bold, x + 24.0, y + 34.0, w - 48.0, WHITE);
+    ui.g.draw_block(&t, x + 24.0, y + 56.0, SUB);
+    let cy = b.bottom() - 36.0;
+    let (h, bw) = ui.chip(id("ask log"), "Ask Spotify for it", x + 24.0, cy, true, None, true);
+    if h.click {
+        app.acts.push(Act::Web("https://www.spotify.com/account/privacy/"));
+    }
+    if ui.chip(id("open log"), "Open the ZIP", x + 36.0 + bw, cy, false, None, true).0.click {
+        app.acts.push(Act::History);
+    }
+    b.h
 }
 
 fn minutes(ms: u64) -> String {
