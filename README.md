@@ -44,7 +44,7 @@ Coming from the Spotify app? **Settings > Import from the Spotify app** brings o
 - **Lyrics:** a full page that fills in word by word where the timing is known
 - **Beside the song:** a lyrics preview, the artist, the credits and what plays next
 - **Mini player:** a small window that stays on top
-- **Listening stats:** minutes, top songs and top artists for each week. Open the [listening history](https://www.spotify.com/account/privacy/) Spotify sends you, and past weeks use Spotify's own log. Add a free Client ID of your own, and plays from your phone and other devices count too, about a minute after each song. Without it, Rustify counts what it plays
+- **Listening stats:** minutes, top songs and top artists for each week. They're live and count every device, from the same list as Spotify's Recents page. For older weeks, open the [listening history](https://www.spotify.com/account/privacy/) Spotify sends you.
 - **Friend activity:** what the people you follow play, if Spotify passes it on
 - **Sound:** a six-band equalizer with presets, volume levelling and crossfade
 - **Local files:** music from your PC, also inside your playlists

@@ -72,7 +72,6 @@ pub enum Act {
     Eq,
     AddFolder,
     History,
-    Live(Option<String>),
     DropFolder(usize),
     Rescan,
     Startup(bool),
@@ -229,10 +228,6 @@ pub struct App {
     pub credits: HashMap<String, Vec<Credit>>,
     credits_asked: HashSet<String>,
     pub stats: Stats,
-    /// Plays from every device come in.
-    pub live: bool,
-    /// The box for the Client ID that needs.
-    pub client: Field,
     /// Nothing until the first answer.
     pub friends: Option<Vec<Friend>>,
     friends_asked: Option<Instant>,
@@ -345,8 +340,6 @@ impl App {
             credits: HashMap::new(),
             credits_asked: HashSet::new(),
             stats: if demo { crate::demo::stats() } else { load("stats.json").unwrap_or_default() },
-            live: false,
-            client: Field::default(),
             friends: None,
             friends_asked: None,
             jam: None,
@@ -669,11 +662,9 @@ impl App {
                 self.send(Cmd::SaveStats(Box::new(self.stats.clone())));
                 self.say("These are your real numbers now");
             }
-            Ev::Live(on) => self.live = on,
-            Ev::Plays(p) => {
-                if self.stats.outside(p, crate::stats::local_day) {
-                    self.send(Cmd::SaveStats(Box::new(self.stats.clone())));
-                }
+            Ev::Plays(before, new) => {
+                self.stats.listed(before, new, crate::stats::local_day);
+                self.send(Cmd::SaveStats(Box::new(self.stats.clone())));
             }
             Ev::Soloist(_) => {} // the backend keeps that one
         }
@@ -1169,7 +1160,6 @@ impl App {
             }
             Act::AddFolder => self.send(Cmd::PickFolder),
             Act::History => self.send(Cmd::History),
-            Act::Live(id) => self.send(Cmd::Live(id)),
             Act::DropFolder(i) => {
                 if i < self.set.folders.len() {
                     self.set.folders.remove(i);
@@ -1255,7 +1245,7 @@ impl App {
 
     /// No box has the keyboard.
     pub fn unfocus(&mut self) {
-        for f in [&mut self.field, &mut self.lib_find, &mut self.list_find, &mut self.key, &mut self.client, &mut self.box_a, &mut self.box_b] {
+        for f in [&mut self.field, &mut self.lib_find, &mut self.list_find, &mut self.key, &mut self.box_a, &mut self.box_b] {
             f.focus = false;
         }
         self.drop_open = false;
