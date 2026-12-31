@@ -9,8 +9,8 @@ use std::time::Instant;
 
 /// Anything shorter counts neither as a play nor as minutes, like at Spotify.
 const COUNTS: u64 = 30_000;
-/// A gap between two plays up to this long was songs played again on another device, a longer one was silence. Not a rule of
-/// Spotify's: it fits two weeks of the phone app's minutes to 0.5%, and anything from 15 to 20 minutes to 1.5%.
+/// Time up to this long that nothing else explains was songs played again, a longer one was silence. Not a rule of Spotify's: it
+/// fits two weeks of the phone app's minutes to 0.6%, and anything from 15 to 20 minutes to 1.5%.
 const REPLAYS: i64 = 16 * 60_000;
 /// How many songs of a past week are kept, and how many weeks.
 const KEEP: usize = 50;
@@ -49,9 +49,9 @@ pub struct Stats {
     log: Vec<(i64, String, u64, bool)>,
     /// The same for plays on other devices: when, the song, how long. Without a song: something the list no longer names.
     away: Vec<(i64, String, u64)>,
-    /// When the newest play known from Spotify's list ended, in ms. Its name changes when old plays have to be read anew:
-    /// `noted` (0.3.3) missed songs played again, `listed_to` (0.3.5) didn't know the PC app's log.
-    pub heard_to: i64,
+    /// Up to when the plays Spotify knows are counted, in ms. Its name changes when old plays have to be read anew: `heard_to`
+    /// (0.3.7) and the ones before didn't know Spotify's log of every play.
+    pub counted_to: i64,
     #[serde(skip)]
     now: Option<Now>,
 }
@@ -163,57 +163,69 @@ impl Stats {
         }
     }
 
-    /// Adds plays from Spotify's list, which has them from every device: when each one ended, in ms, and the song. What Rustify
-    /// played itself is in there too, but it was measured here.
+    /// Adds what Spotify knows from every device. What Rustify played itself is in there too, but it was measured here.
     ///
-    /// The list keeps only the latest play of a song in each session. Looking every minute sees them all; when nobody `watched`,
-    /// a song played again has left a gap where it was before.
-    pub fn listed(&mut self, mut plays: Vec<(i64, Arc<Track>)>, watched: bool, day: impl Fn(i64) -> i32) {
-        if self.heard_to == 0 {
+    /// `older` is from before Spotify's log begins: only when each song ended, and only its latest play in each session, so one
+    /// played again has left a gap where it was before.
+    pub fn played(&mut self, mut older: Vec<(i64, Arc<Track>)>, plays: Vec<Play>, day: impl Fn(i64) -> i32) {
+        if self.counted_to == 0 {
             self.away.clear();
             if self.real == 0 {
-                self.take_over(Stats::default()); // the list knows these days better, only the measured plays stay
+                self.take_over(Stats::default()); // Spotify knows these days better, only the measured plays stay
             }
         }
         let now = crate::app::unix_now();
         self.away.retain(|a| a.0 > now - RECENT as i64 * 86_400);
         // of two that ended at once, the longer one was most likely the one heard
-        plays.sort_by_key(|p| (p.0, std::cmp::Reverse(p.1.ms)));
-        for same in plays.chunk_by(|a, b| a.0 == b.0) {
-            let (from, end) = (std::mem::replace(&mut self.heard_to, same[0].0), same[0].0);
+        older.sort_by_key(|p| (p.0, std::cmp::Reverse(p.1.ms)));
+        for same in older.chunk_by(|a, b| a.0 == b.0) {
+            let (from, end) = (std::mem::replace(&mut self.counted_to, same[0].0), same[0].0);
             let gap = if from == 0 { i64::MAX } else { end - from };
             let at = end / 1000;
-            let (mut left, mut elsewhere) = (gap, 0);
+            let (mut left, mut other) = (gap, 0);
             for (_, t) in same {
-                // shortcut: a song broken off before a long pause counts in full; watch the devices live if that turns out to matter
                 let ms = left.min(t.ms as i64);
                 left -= ms;
                 let mine = |l: &(i64, String, u64, bool)| (at > l.0 - l.2 as i64 / 1000 + 2 && at <= l.0 + 10) || (l.1 == t.uri && at > l.0 && at < l.0 + 3600);
-                if self.log.iter().any(mine) {
-                    continue;
-                }
-                elsewhere += ms as u64;
-                // the phone leaves files of one's own out as well
-                if ms as u64 >= COUNTS && at > self.real && !t.uri.starts_with("spotify:local:") {
-                    self.away.push((at, t.uri.clone(), ms as u64));
-                    self.hear(t, ms as u64, true, day(at));
+                if !self.log.iter().any(mine) {
+                    other += ms as u64;
+                    self.elsewhere(at, t, ms as u64, &day);
                 }
             }
-            if !watched && gap < REPLAYS && at > self.real {
+            if gap < REPLAYS && at > self.real {
                 let measured: u64 = self.log.iter().filter(|l| l.0 * 1000 > from && l.0 <= at + 10).map(|l| l.2).sum();
-                let ms = (gap as u64).saturating_sub(elsewhere + measured);
+                let ms = (gap as u64).saturating_sub(other + measured);
                 if ms > 0 {
                     self.away.push((at, String::new(), ms));
                     self.week_of(ms, day(at));
                 }
             }
         }
+        for p in plays {
+            let end = p.at + p.ms as i64;
+            self.counted_to = self.counted_to.max(end);
+            let mine = |l: &(i64, String, u64, bool)| {
+                let (to, from) = (l.0 * 1000, l.0 * 1000 - l.2 as i64);
+                (l.1 == p.track.uri && to > p.at && to <= p.next + SLACK) || (to.min(end) - from.max(p.at)) * 2 > p.ms as i64
+            };
+            if !self.log.iter().any(mine) {
+                self.elsewhere(end / 1000, &p.track, p.ms, &day);
+            }
+        }
+    }
+
+    fn elsewhere(&mut self, at: i64, t: &Arc<Track>, ms: u64, day: &impl Fn(i64) -> i32) {
+        // the phone leaves files of one's own out as well
+        if ms >= COUNTS && at > self.real && !t.uri.starts_with("spotify:local:") {
+            self.away.push((at, t.uri.clone(), ms));
+            self.hear(t, ms, true, day(at));
+        }
     }
 
     /// Spotify's own log takes the place of everything counted here up to its end. What came after it stays.
     pub fn take_over(&mut self, spotify: Stats) {
-        let (now, heard_to, real) = (self.now.take(), self.heard_to, spotify.real);
-        let old = std::mem::replace(self, Stats { now, heard_to, ..spotify });
+        let (now, counted_to, real) = (self.now.take(), self.counted_to, spotify.real);
+        let old = std::mem::replace(self, Stats { now, counted_to, ..spotify });
         let songs: HashMap<&str, &Arc<Track>> = old.weeks.iter().flat_map(|w| &w.songs).map(|s| (s.track.uri.as_str(), &s.track)).collect();
         for l in old.log.into_iter().filter(|l| l.0 > real) {
             if let Some(t) = songs.get(l.1.as_str()).filter(|_| l.3) {
@@ -388,22 +400,45 @@ pub fn week_name(monday: i32) -> String {
     }
 }
 
-/// Puts the plays the list has lost back into it, from the log of Spotify's own app on this PC. That one has every play, but only
-/// when it began; `log` has them in order.
-pub fn with_replays(list: &mut Vec<(i64, Arc<Track>)>, log: &[(i64, Arc<Track>)]) {
+/// A song heard on any device, times in ms.
+pub struct Play {
+    /// When it began.
+    pub at: i64,
+    pub ms: u64,
+    /// When the next song in the log began.
+    pub next: i64,
+    pub track: Arc<Track>,
+}
+
+/// Songs can overlap this much, by crossfade and by the clocks of two devices.
+pub const SLACK: i64 = 15_000;
+
+/// Works out how long each song was heard. `starts` is Spotify's log, with every play but only its beginning; `ends` is the list of
+/// recent plays, which knows when the latest play of a song in each session ended. Both are in order.
+///
+/// A song on repeat is in the log only once, so the time until the next one tells how often it ran.
+pub fn work_out(starts: &[(i64, Arc<Track>)], ends: &[(i64, Arc<Track>)]) -> Vec<Play> {
     // a recording can have two ids, and one of them its own ending in the title
     let name = |t: &Track| t.title.split(" (").next().unwrap_or("").split(" - ").next().unwrap_or("").to_lowercase();
-    let mut lost = vec![];
-    for w in log.windows(2) {
-        let ((start, t), next) = (&w[0], w[1].0);
-        let listed = |p: &(i64, Arc<Track>)| p.0 >= *start && p.0 <= next + 4000 && (p.1.uri == t.uri || name(&p.1) == name(t));
-        if !list.iter().any(listed) {
-            // under the id the list has for it, or it would count as two songs
-            let same = list.iter().find(|p| name(&p.1) == name(t) && p.1.ms.abs_diff(t.ms) < 5000 && p.1.artists.first().map(|a| &a.name) == t.artists.first().map(|a| &a.name));
-            lost.push(((start + t.ms as i64).min(next), same.map_or(t, |p| &p.1).clone()));
+    let mut out = vec![];
+    for (i, (start, t)) in starts.iter().enumerate() {
+        let next = starts.get(i + 1).map_or(i64::MAX, |n| n.0);
+        let later = &ends[ends.partition_point(|e| e.0 <= *start)..];
+        let end = later.iter().take_while(|e| e.0 <= next.saturating_add(4000)).find(|e| e.1.uri == t.uri || name(&e.1) == name(t)).map(|e| e.0.min(next));
+        let len = t.ms as i64;
+        let mut left = match end.unwrap_or(next) - start {
+            ms if ms <= len + REPLAYS => ms,
+            _ if end.is_some() => len, // paused for long, then went on
+            _ => 0,                    // still playing, or only opened
+        };
+        let mut at = *start;
+        while left >= COUNTS as i64 && len >= COUNTS as i64 {
+            out.push(Play { at, ms: left.min(len) as u64, next: end.unwrap_or(next), track: t.clone() });
+            left -= len;
+            at += len;
         }
     }
-    list.extend(lost);
+    out
 }
 
 #[cfg(test)]
@@ -449,29 +484,35 @@ mod tests {
         s.hear(&t("here", 200), 150_000, true, day(now));
         s.log.push((now, "here".into(), 150_000, true));
         let at = |sec: i64| (now + sec) * 1000;
-        s.listed(vec![(at(3), t("here", 200)), (at(3), t("stray", 250)), (at(-600), t("first", 100)), (at(-560), t("part", 200)), (at(-559), t("skipped", 200)), (at(-9 * 86_400), t("old", 100))], false, day);
+        s.played(vec![(at(3), t("here", 200)), (at(3), t("stray", 250)), (at(-600), t("first", 100)), (at(-560), t("part", 200)), (at(-559), t("skipped", 200)), (at(-9 * 86_400), t("old", 100))], vec![], day);
         let sum = |s: &Stats| s.weeks.iter().map(Week::ms).sum::<u64>() / 1000;
         // the gap before "here" is 562 s: 150 were measured, the others were songs played again
-        assert_eq!((sum(&s), s.away.len(), s.heard_to), (150 + 100 + 40 + 100 + 412, 4, at(3)));
+        assert_eq!((sum(&s), s.away.len(), s.counted_to), (150 + 100 + 40 + 100 + 412, 4, at(3)));
         assert!(s.weeks.len() >= 2 && s.weeks.windows(2).all(|w| w[0].monday < w[1].monday));
-        // later, watched: this one went on from Rustify, two ended at once on the phone, and one was played again after a pause
-        s.listed(vec![(at(60), t("here", 200)), (at(400), t("short", 100)), (at(400), t("long", 300))], true, day);
-        s.listed(vec![(at(900), t("long", 300))], true, day);
-        assert_eq!((sum(&s), s.away.len()), (802 + 300 + 40 + 300, 7));
+        // then the log: one that Rustify measured with a pause in it, and one from the phone that is on repeat
+        s.log.push((now + 400, "here".into(), 200_000, true));
+        s.played(vec![], work_out(&[(at(50), t("here", 200)), (at(400), t("long", 300)), (at(1050), t("next", 90))], &[(at(400), t("here", 200))]), day);
+        assert_eq!((sum(&s), s.away.len(), s.counted_to), (802 + 650, 7, at(1050)));
         // a real log takes over up to its end, the later plays stay
         s.take_over(Stats { real: now - 580, ..Default::default() });
-        assert_eq!((sum(&s), s.heard_to), (150 + 40 + 412 + 640, at(900)));
+        assert_eq!((sum(&s), s.counted_to), (150 + 200 + 40 + 412 + 650, at(1050)));
     }
 
     #[test]
-    fn lost_replays_come_back() {
-        let t = |uri: &str, title: &str| Arc::new(Track { uri: uri.into(), title: title.into(), ms: 200_000, ..Default::default() });
-        let (a, b) = (t("a", "Song"), t("b", "Other"));
-        // a, b, a again, and a stopped halfway: the list only has the last a, and b under its other id
-        let mut list = vec![(397_000, t("b2", "Other - Remaster")), (700_000, a.clone())];
-        with_replays(&mut list, &[(0, a.clone()), (197_000, b.clone()), (394_000, a.clone()), (640_000, a.clone()), (9_000_000, b), (9_900_000, a)]);
-        list.sort_by_key(|p| p.0);
-        assert_eq!(list.iter().map(|p| (p.0, p.1.uri.as_str())).collect::<Vec<_>>(), [(197_000, "a"), (397_000, "b2"), (594_000, "a"), (700_000, "a"), (9_200_000, "b2")]);
+    fn plays_are_worked_out_from_their_beginnings() {
+        let t = |uri: &str, title: &str, sec: u32| Arc::new(Track { uri: uri.into(), title: title.into(), ms: sec * 1000, ..Default::default() });
+        let hour = 3_600_000;
+        let starts = [
+            (0, t("a", "Song", 182)),                 // three times on repeat
+            (544_000, t("b", "Skipped", 200)),        // left after 20 s
+            (564_000, t("c", "Paused", 200)),         // went on hours later, and is under another id in the list
+            (3 * hour, t("d", "Opened", 200)),        // never played
+            (9 * hour, t("e", "Broken off", 200)),    // then silence
+            (9 * hour + 400_000, t("f", "Now", 200)), // still playing
+        ];
+        let ends = [(2 * hour, t("c2", "Paused - Remaster", 201)), (9 * hour + 50_000, t("e", "Broken off", 200))];
+        let got: Vec<_> = work_out(&starts, &ends).iter().map(|p| (p.at / 1000, p.ms / 1000, p.track.uri.clone())).collect();
+        assert_eq!(got, [(0, 182, "a".into()), (182, 182, "a".into()), (364, 180, "a".into()), (564, 200, "c".into()), (9 * 3600, 50, "e".into())]);
     }
 
     #[test]

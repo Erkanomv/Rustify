@@ -662,8 +662,8 @@ impl App {
                 self.send(Cmd::SaveStats(Box::new(self.stats.clone())));
                 self.say("These are your real numbers now");
             }
-            Ev::Plays(new, watched) => {
-                self.stats.listed(new, watched, crate::stats::local_day);
+            Ev::Plays(older, new) => {
+                self.stats.played(older, new, crate::stats::local_day);
                 self.send(Cmd::SaveStats(Box::new(self.stats.clone())));
             }
             Ev::Soloist(_) => {} // the backend keeps that one
