@@ -11,6 +11,7 @@ mod player;
 mod pulse;
 mod smtc;
 mod sound;
+mod spare;
 mod stats;
 mod ui;
 mod update;

@@ -1,8 +1,8 @@
 //! The icons, drawn for Rustify. Each is a grid size and its parts: a path (absolute SVG) and a stroke width, 0 to fill.
-type Icon = (f32, &'static [(&'static str, f32)]);
+pub type Icon = (f32, &'static [(&'static str, f32)]);
 
 pub fn find(name: &str) -> &'static Icon {
-    &ICONS.iter().find(|i| i.0 == name).unwrap_or_else(|| panic!("no icon {name}")).1
+    &ICONS.iter().chain(&crate::spare::SHAPES).find(|i| i.0 == name).unwrap_or_else(|| panic!("no icon {name}")).1
 }
 
 const ICONS: &[(&str, Icon)] = &[

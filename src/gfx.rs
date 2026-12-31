@@ -241,7 +241,8 @@ impl Gfx {
     pub fn new() -> Result<Gfx> {
         unsafe {
             let mut d3d = None;
-            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED;
+            // the driver would start a thread per processor core, each with its own memory, for scenes far heavier than this
+            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
             let hw = D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None);
             if hw.is_err() {
                 D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None)?;
@@ -326,6 +327,20 @@ impl Gfx {
     }
 
     // ---------- where the picture goes ----------
+
+    /// Nobody sees the window: what can be made again goes.
+    pub fn rest(&mut self) {
+        self.texts.clear();
+        self.smooths.borrow_mut().clear();
+        unsafe {
+            if let Ok(d) = self.ctx.GetDevice() {
+                d.ClearResources(0);
+            }
+            if let Ok(d) = self.dxgi.cast::<IDXGIDevice3>() {
+                d.Trim();
+            }
+        }
+    }
 
     pub fn attach(&mut self, hwnd: HWND, w: u32, h: u32) -> Result<()> {
         unsafe {

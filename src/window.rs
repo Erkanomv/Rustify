@@ -46,6 +46,8 @@ struct State {
     before_full: Option<(WINDOW_STYLE, RECT)>,
     /// The big window's place, and whether it was maximised.
     before_mini: Option<(RECT, bool)>,
+    /// Hidden or minimised, and what isn't needed then is gone.
+    rested: bool,
     /// Held as long as this is the only copy.
     lock: HANDLE,
     over: Option<Over>,
@@ -287,6 +289,7 @@ pub fn shot(args: &[String]) -> Result<()> {
                     "sort" => st.app.sort_menu = Some((300.0, 180.0, true)),
                     "search" => acts.push(Act::Go(Route::Search(opt("--find", "ar")))),
                     "lyrics" => acts.push(Act::Go(Route::Lyrics)),
+                    "spare" => acts.push(Act::Go(Route::Spare)),
                     "stage" => {
                         st.app.set.pulse = opt("--pulse", "4").parse().unwrap_or(4);
                         st.app.set.stage = opt("--beside", "1").parse().unwrap_or(1);
@@ -376,6 +379,7 @@ fn state(g: Gfx, demo: bool, wake: impl Fn() + Send + Sync + Clone + 'static) ->
         title: String::new(),
         before_full: None,
         before_mini: None,
+        rested: false,
         lock: HANDLE::default(),
         over: None,
         arrived: None,
@@ -394,8 +398,8 @@ fn shade(hwnd: HWND, on: bool) {
 pub fn run(demo: bool, away: bool, again: bool) -> Result<()> {
     unsafe {
         // LyricDrop looks for a player with "Spotify" in its id; the demo stays out of its way
-        SetCurrentProcessExplicitAppUserModelID(if demo { w!("Rustify.Demo") } else { w!("Rustify.Spotify") })?;
-        let name = if demo { w!("RustifyDemo") } else { w!("Rustify") };
+        SetCurrentProcessExplicitAppUserModelID(if demo || away { w!("Rustify.Demo") } else { w!("Rustify.Spotify") })?;
+        let name = if demo { w!("RustifyDemo") } else if away { w!("RustifyAway") } else { w!("Rustify") };
         let one = || -> Result<_> { Ok((CreateMutexW(None, false, name)?, GetLastError() == ERROR_ALREADY_EXISTS)) };
         let mut lock = one()?;
         for _ in 0..100 {
@@ -510,8 +514,14 @@ unsafe fn tick(hwnd: HWND) -> Result<()> {
         let Some((acts, cursor, title)) = with(|s| -> Result<_> {
             s.app.zoomed = zoomed;
             if asleep {
+                if !std::mem::replace(&mut s.rested, true) {
+                    s.ui.g.rest();
+                }
                 s.doze();
-            } else if let Err(e) = s.frame() {
+            } else if let Err(e) = {
+                s.rested = false;
+                s.frame()
+            } {
                 // the graphics card went away (driver update, sleep): build everything again
                 if ![0x887A0005u32, 0x887A0007, 0x8899000C].contains(&(e.code().0 as u32)) {
                     return Err(e);
@@ -1266,6 +1276,7 @@ mod tests {
             st.app.set.classic = classic;
             (st.ui.i.x, st.ui.i.y, st.ui.i.inside) = (x, y, true);
             for n in 0..6 {
+                st.app.taps.clear(); // these are slow clicks
                 for _ in 0..3 {
                     st.frame().unwrap();
                 }
@@ -1275,6 +1286,94 @@ mod tests {
                 st.frame().unwrap();
                 st.frame().unwrap();
                 assert_eq!(st.app.menu.is_some(), n % 2 == 0, "classic {classic}, click {n}");
+            }
+        }
+    }
+
+    /// Pictures of a few turns, in study/shots/v.
+    #[test]
+    #[ignore]
+    fn quiet_pictures() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        for (name, classic, w, h, turns) in [("s1", false, 1370, 835, 5), ("s2", true, 1370, 835, 3), ("s3", false, 840, 640, 2), ("s4", true, 1370, 835, 60)] {
+            let mut st = state(Gfx::new().unwrap(), true, || {});
+            st.ui.g.attach_offscreen(w, h).unwrap();
+            st.app.set.classic = classic;
+            st.app.set.right = 0;
+            st.app.acts.push(Act::Go(Route::Spare));
+            (0..60).for_each(|_| st.frame().unwrap());
+            let t = Instant::now();
+            let mut n = 7;
+            while t.elapsed().as_secs() < 14 {
+                let g = st.app.spare.as_mut().unwrap();
+                if g.turns.len() < turns * 2 && g.mine() && g.waiting == 0 {
+                    let m = g.now().moves();
+                    n = n * 31 % 9973 + 7;
+                    g.play(m[n % m.len()]);
+                } else if g.waiting == 0 && (g.turns.len() >= turns * 2 || g.over().is_some()) {
+                    break;
+                }
+                st.frame().unwrap();
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            // pick one up, to see where it can go
+            let g = st.app.spare.as_mut().unwrap();
+            g.chosen = g.now().moves().iter().map(|m| m.from).max_by_key(|f| g.now().moves().iter().filter(|m| m.from == *f).count());
+            (st.ui.i.x, st.ui.i.y, st.ui.i.inside) = (w as f32 - 40.0, 20.0, true);
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_millis(8));
+                st.frame().unwrap();
+            }
+            st.ui.g.save_png(&format!("study/shots/v/{name}.png")).unwrap();
+        }
+    }
+
+    /// Many quick clicks on the logo, in both looks. Then a move by clicking and one by pulling, each answered.
+    #[test]
+    fn quick_clicks_lead_there() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let mut st = state(Gfx::new().unwrap(), true, || {});
+        st.ui.g.attach_offscreen(1370, 835).unwrap();
+        for (classic, x, y) in [(true, 38.0, 33.0), (false, 70.0, 30.0)] {
+            st.app.set.classic = classic;
+            st.app.acts.push(Act::Go(Route::Home));
+            st.frame().unwrap();
+            (st.ui.i.x, st.ui.i.y, st.ui.i.inside) = (x, y, true);
+            for n in 0..7 {
+                assert!(*st.app.route() != Route::Spare, "classic {classic}, after {n}");
+                st.frame().unwrap();
+                (st.ui.i.down, st.ui.i.pressed) = (true, true);
+                st.frame().unwrap();
+                (st.ui.i.down, st.ui.i.released) = (false, true);
+                st.frame().unwrap();
+                st.frame().unwrap();
+            }
+            assert!(*st.app.route() == Route::Spare && st.app.menu.is_none(), "classic {classic}");
+            (0..40).for_each(|_| st.frame().unwrap());
+            for (from, to, pull) in [(52u8, 36u8, false), (62, 45, true)] {
+                let g = st.app.spare.as_ref().unwrap();
+                if g.turns.len() > 3 {
+                    break; // the second look finds the first one's game
+                }
+                let (n, at) = (g.turns.len(), |i: u8| rect(g.inside.x + (i % 8) as f32 * g.inside.w / 8.0, g.inside.y + (i / 8) as f32 * g.inside.h / 8.0, g.inside.w / 8.0, g.inside.h / 8.0));
+                let (a, b) = (at(from), at(to));
+                for (p, down, up) in if pull { vec![(a, true, false), (b, false, false), (b, false, true)] } else { vec![(a, true, false), (a, false, true), (b, true, false), (b, false, true)] } {
+                    (st.ui.i.x, st.ui.i.y) = (p.cx(), p.cy());
+                    st.frame().unwrap();
+                    (st.ui.i.pressed, st.ui.i.released) = (down, up);
+                    st.frame().unwrap();
+                }
+                let t = Instant::now();
+                while st.app.spare.as_ref().unwrap().turns.len() < n + 2 {
+                    assert!(t.elapsed().as_secs() < 20, "no answer to {from}-{to}");
+                    st.frame().unwrap();
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                assert_eq!(st.app.spare.as_ref().unwrap().turns[n].m.to, to);
             }
         }
     }

@@ -131,7 +131,7 @@ fn side(app: &mut App, ui: &mut Ui, r: Rect, wide: f32, hot: &mut Vec<Rect>) {
     if open {
         ui.g.text("Rustify", 18.0, W::Black, r.x + 60.0, ly, 100.0, WHITE);
     }
-    if h.click {
+    if h.click && !spare::tap(app) {
         app.acts.push(Act::Menu(r.x, logo.bottom() + 4.0, app_menu(app)));
     }
     hot.push(logo);

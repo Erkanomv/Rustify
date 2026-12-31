@@ -26,6 +26,7 @@ pub enum Route {
     Stats(Option<i32>),
     /// Getting Spotify's player running.
     Setup,
+    Spare,
 }
 
 /// What happens to the window while an update takes over.
@@ -386,6 +387,8 @@ pub struct App {
     /// When the music pauses by itself.
     pub sleep: Option<Instant>,
     pub account: Option<Account>,
+    pub spare: Option<Box<crate::spare::Game>>,
+    pub taps: Vec<Instant>,
     pub veil: Option<Veil>,
     /// Update was clicked, so it restarts by itself once the new version is there.
     pub restart_soon: bool,
@@ -549,6 +552,8 @@ impl App {
             part: 0,
             sleep: None,
             account: None,
+            spare: None,
+            taps: vec![],
             veil: None,
             restart_soon: false,
             handed: false,

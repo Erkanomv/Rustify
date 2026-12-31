@@ -10,6 +10,7 @@ use crate::ui::*;
 use std::sync::Arc;
 
 mod fresh;
+mod spare;
 pub mod veil;
 
 const TOP: f32 = 64.0;
@@ -281,19 +282,22 @@ fn swap_names(app: &App) -> (Option<(Arc<Track>, f32)>, f32, f32) {
 fn mini(app: &mut App, ui: &mut Ui, w: f32, h: f32) -> Vec<Rect> {
     const FOOT: f32 = 122.0;
     ui.g.fill(rect(0.0, 0.0, w, h), BASE);
-    let s = (h - FOOT - 8.0).min(w - 16.0).max(40.0);
-    let c = rect((w - s) / 2.0, 8.0 + ((h - FOOT - 8.0 - s) / 2.0).max(0.0), s, s);
+    let s = (h - FOOT - 8.0).min(w - 16.0);
     let top = h - FOOT;
-    let tw = w - 24.0 - 68.0;
+    // too low for a cover above the names: it goes beside them
+    let low = s < 72.0;
+    let c = if low { rect(12.0, top + 7.0, 44.0, 44.0) } else { rect((w - s) / 2.0, 8.0 + ((h - FOOT - 8.0 - s) / 2.0).max(0.0), s, s) };
+    let x = if low { 68.0 } else { 12.0 };
+    let tw = w - x - 12.0 - 68.0;
     if let Some(t) = app.p.cur.clone() {
-        swap_cover(app, ui, "mini cover", &t, c, ui.look(6.0, 18.0));
+        swap_cover(app, ui, "mini cover", &t, c, if low { 6.0 } else { ui.look(6.0, 18.0) });
         let (old, a, dy) = swap_names(app);
         if let Some((o, a)) = old {
-            ui.g.text(&o.title, 14.0, W::Bold, 12.0, top + 20.0, tw, WHITE.a(a));
-            ui.g.text(&o.artist_line(), 12.0, W::Regular, 12.0, top + 38.0, tw, SUB.a(a));
+            ui.g.text(&o.title, 14.0, W::Bold, x, top + 20.0, tw, WHITE.a(a));
+            ui.g.text(&o.artist_line(), 12.0, W::Regular, x, top + 38.0, tw, SUB.a(a));
         }
-        ui.g.text(&t.title, 14.0, W::Bold, 12.0, top + 20.0 + dy, tw, WHITE.a(a));
-        ui.g.text(&t.artist_line(), 12.0, W::Regular, 12.0, top + 38.0 + dy, tw, SUB.a(a));
+        ui.g.text(&t.title, 14.0, W::Bold, x, top + 20.0 + dy, tw, WHITE.a(a));
+        ui.g.text(&t.artist_line(), 12.0, W::Regular, x, top + 38.0 + dy, tw, SUB.a(a));
         let on = app.liked.contains(&t.uri);
         if !is_local(&t.uri) && tick_btn(ui, id("mini like"), w - 56.0, top + 28.0, 16.0, on, if on { "Remove from Liked Songs" } else { "Save to Liked Songs" }) {
             app.acts.push(Act::Like(t));
@@ -357,7 +361,43 @@ fn resizer(app: &mut App, ui: &mut Ui, r: Rect, which: u8) {
 
 // ---------- the top ----------
 
+/// The new look's window buttons: three round lights, which say what they do when the mouse is near.
+fn lights(app: &mut App, ui: &mut Ui, w: f32) -> Vec<Rect> {
+    // as far from the side as from the top, in line with the search field
+    let (h, all) = (56.0, rect(w - 92.0, 0.0, 92.0, 56.0));
+    let near = ui.over(all);
+    let t = ui.ease(id("lights"), near as u8 as f32, 20.0);
+    let items = [(Act::Minimize, 0xfebc2e), (Act::Maximize, 0x28c840), (Act::Shut, 0xff5f57)];
+    for (i, (act, c)) in items.into_iter().enumerate() {
+        // easier to hit than they look, and the last one reaches into the corner
+        let r = rect(all.x + 9.0 + i as f32 * 22.0, 0.0, if i == 2 { 39.0 } else { 22.0 }, h);
+        let (cx, cy) = (all.x + 20.0 + i as f32 * 22.0, h / 2.0);
+        let hit = ui.hit(id(("cap", i)), r);
+        ui.g.circle(cx, cy, 7.0, Color(c, 1.0).mix(BLACK, if hit.held { 0.25 } else { 0.0 }));
+        if t > 0.0 {
+            let c = BLACK.a(0.6 * t);
+            let e = if i == 2 { 2.4 } else { 3.2 };
+            if i == 2 {
+                ui.g.line(&[(cx - e, cy - e), (cx + e, cy + e)], 1.4, c);
+                ui.g.line(&[(cx - e, cy + e), (cx + e, cy - e)], 1.4, c);
+            } else {
+                ui.g.line(&[(cx - e, cy), (cx + e, cy)], 1.4, c);
+            }
+            if i == 1 && !app.maximized {
+                ui.g.line(&[(cx, cy - e), (cx, cy + e)], 1.4, c);
+            }
+        }
+        if hit.click {
+            app.acts.push(act);
+        }
+    }
+    vec![all]
+}
+
 fn caption(app: &mut App, ui: &mut Ui, w: f32, h: f32) -> Vec<Rect> {
+    if ui.fresh {
+        return lights(app, ui, w);
+    }
     let mut hot = vec![];
     let items = [("min", Act::Minimize), (if app.maximized { "restore" } else { "max" }, Act::Maximize), ("x", Act::Shut)];
     for (i, (icon, act)) in items.into_iter().enumerate() {
@@ -378,7 +418,7 @@ fn caption(app: &mut App, ui: &mut Ui, w: f32, h: f32) -> Vec<Rect> {
 fn top_bar(app: &mut App, ui: &mut Ui, w: f32) -> Vec<Rect> {
     let cy = 32.0;
     let mut hot = caption(app, ui, w, TOP);
-    if ui.icon_btn(id("dots"), "dots", 36.0, cy, 24.0, WHITE, "").click {
+    if ui.icon_btn(id("dots"), "dots", 36.0, cy, 24.0, WHITE, "").click && !spare::tap(app) {
         let items = app_menu(app);
         app.acts.push(Act::Menu(20.0, 52.0, items));
     }
@@ -394,7 +434,7 @@ fn top_bar(app: &mut App, ui: &mut Ui, w: f32) -> Vec<Rect> {
     hot.extend([rect(16.0, 12.0, 120.0, 40.0)]);
 
     // home and search sit in the middle of the window, 474 wide, and shrink when it's tight
-    let sw = 474.0f32.min(w - 2.0 * 226.0);
+    let sw = 474.0f32.min(w - 2.0 * 234.0);
     let x0 = (w - sw - 56.0) / 2.0;
     let home = rect(x0, 8.0, 48.0, 48.0);
     let hh = ui.button(id("home"), home);
@@ -1324,6 +1364,7 @@ fn main_view(app: &mut App, ui: &mut Ui, r: Rect) {
             None => pending(app, ui, r, &u),
         },
         Route::Setup => setup(app, ui, r),
+        Route::Spare => spare::draw(app, ui, r),
         Route::Settings => settings(app, ui, r),
         Route::Account => account(app, ui, r),
         Route::Stats(week) => stats(app, ui, r, week),

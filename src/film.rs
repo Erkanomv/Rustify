@@ -25,6 +25,7 @@ pub fn read(path: &Path, blur: f32) -> Result<Film> {
     let reach = (6.0 * blur * more.sqrt()).round() as i32;
     unsafe {
         MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
+        let _end = Ended; // dropped after the reader
         let mut how = None;
         MFCreateAttributes(&mut how, 2)?;
         let how = how.ok_or_else(windows::core::Error::empty)?;
@@ -63,6 +64,14 @@ pub fn read(path: &Path, blur: f32) -> Result<Film> {
             b.Unlock()?;
         }
         Ok(film)
+    }
+}
+
+/// Windows' video code goes back to sleep, with its threads and buffers.
+struct Ended;
+impl Drop for Ended {
+    fn drop(&mut self) {
+        let _ = unsafe { MFShutdown() };
     }
 }
 
