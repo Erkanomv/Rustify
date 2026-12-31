@@ -2370,7 +2370,7 @@ fn stats(app: &mut App, ui: &mut Ui, r: Rect, week: Option<i32>) {
     y += 72.0;
     ui.g.text(if monday == this { "This week" } else { "Week in review" }, 24.0, W::Bold, x, y, w, WHITE);
     let nw = ui.g.text(&crate::stats::week_name(monday), 14.0, W::Regular, x, y + 26.0, w, SUB);
-    let live = app.stats.listed_to > 0;
+    let live = app.stats.heard_to > 0;
     if live && monday == this {
         ui.g.circle(x + nw + 18.0, y + 26.0, 4.0, RUST);
         ui.g.text("Live from all your devices", 14.0, W::Regular, x + nw + 30.0, y + 26.0, w, SUB);
@@ -2514,7 +2514,7 @@ fn stats(app: &mut App, ui: &mut Ui, r: Rect, week: Option<i32>) {
         y += 32.0;
         format!("Spotify's own log of every device until {to}. After that, {}", if live { "Spotify's list of recent plays, with the minutes worked out from when each song ended." } else { "what you play in Rustify on this PC, until you read a newer file." })
     } else if live {
-        format!("Your plays since {} come from Spotify's own list, on every device, once a minute. It says when each song ended, and the minutes are worked out from that. If a song ran again while Rustify was closed, only its minutes count.", crate::stats::day_name(app.stats.since))
+        format!("Your plays since {} come from Spotify's own list, on every device, once a minute, and from the Spotify app's play log on this PC. It says when each song ended, and the minutes are worked out from that. Songs you repeat on another device while Rustify is closed only count as minutes.", crate::stats::day_name(app.stats.since))
     } else if app.stats.weeks.is_empty() { "Rustify starts counting with the next song you play.".into() } else { format!("Counted by Rustify on this PC since {}. Your phone also counts what you play elsewhere.", crate::stats::day_name(app.stats.since)) };
     let t = ui.g.block(&since, 13.0, W::Regular, w, 0);
     ui.g.draw_block(&t, x, y + 8.0, Color(0x7c7c7c, 1.0));

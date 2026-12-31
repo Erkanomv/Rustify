@@ -608,15 +608,15 @@ impl Back {
 
     /// Looks once a minute for what was played on any device, in the list behind Spotify's own Recents page.
     async fn watch_plays(self: Arc<Self>) {
-        let mut noted = block_in_place(|| load::<crate::stats::Stats>("stats.json")).map_or(0, |s| s.listed_to);
-        let (mut told, mut looked) = (false, None::<std::time::Instant>);
+        let mut noted = block_in_place(|| load::<crate::stats::Stats>("stats.json")).map_or(0, |s| s.heard_to);
+        let (mut told, mut looked) = (false, None);
         loop {
             // the first look comes right after connecting
             tokio::time::sleep(Duration::from_secs(if self.session().is_ok() { 60 } else { 3 })).await;
-            match self.plays(noted).await {
+            // nobody can finish the same song twice within a few minutes unseen
+            let watched = looked.is_some_and(|t: std::time::Instant| t.elapsed() < Duration::from_secs(150));
+            match self.plays(noted, watched).await {
                 Ok(new) => {
-                    // nobody can finish the same song twice within a few minutes unseen
-                    let watched = looked.is_some_and(|t| t.elapsed() < Duration::from_secs(150));
                     looked = Some(std::time::Instant::now());
                     if let Some(p) = new.last() {
                         noted = p.0;
@@ -633,8 +633,8 @@ impl Back {
         }
     }
 
-    /// The plays that ended after `noted`, the oldest first.
-    async fn plays(&self, noted: i64) -> Res<Vec<(i64, Arc<Track>)>> {
+    /// The plays that ended after `noted`, the oldest first. When nobody `watched` the list before, it has lost some.
+    async fn plays(&self, noted: i64, watched: bool) -> Res<Vec<(i64, Arc<Track>)>> {
         let s = self.session()?;
         let mut all = vec![];
         // the newest hundred nearly always reach back far enough; otherwise the whole list
@@ -646,13 +646,19 @@ impl Back {
                 break;
             }
         }
-        let new = all.partition_point(|p| p.0 <= noted);
-        if new == all.len() {
+        if all.last().is_none_or(|p| p.0 <= noted) {
             return Ok(vec![]);
         }
-        let uris: Vec<String> = all[new..].iter().map(|p| p.1.clone()).collect();
+        let user = s.username();
+        let mut log = if watched { vec![] } else { tokio::task::spawn_blocking(move || pc_log(&user)).await? };
+        log.retain(|p| p.0 > noted);
+        let uris: Vec<String> = all.iter().filter(|p| p.0 > noted).chain(&log).map(|p| p.1.clone()).collect();
         let known: HashMap<String, Arc<Track>> = self.tracks(&uris).await?.into_iter().map(|t| (t.uri.clone(), t)).collect();
-        Ok(all[new..].iter().filter_map(|p| Some((p.0, known.get(&p.1)?.clone()))).collect())
+        let named = |v: Vec<(i64, String)>| v.into_iter().filter_map(|(at, uri)| Some((at, known.get(&uri).cloned().or_else(|| own_file(&uri))?))).collect::<Vec<_>>();
+        let mut new = named(all.into_iter().filter(|p| p.0 > noted).collect());
+        crate::stats::with_replays(&mut new, &named(log));
+        new.sort_by_key(|p| p.0);
+        Ok(new)
     }
 
     /// Spotify's ZIP, or one of the files from it with its neighbours.
@@ -1238,6 +1244,38 @@ fn spotify_prefs() -> Prefs {
     p
 }
 
+/// What Spotify's own app played on this PC lately, up to 500 songs: when each began, in ms, and its uri.
+fn pc_log(user: &str) -> Vec<(i64, String)> {
+    let Some(home) = std::env::var_os("LOCALAPPDATA") else { return vec![] };
+    let file = std::path::PathBuf::from(home).join("Spotify/Users").join(format!("{user}-user")).join("list_player_play_history");
+    let mut v = std::fs::read(file).ok().map(|b| read_pc_log(&b)).unwrap_or_default();
+    v.sort();
+    v
+}
+
+fn read_pc_log(b: &[u8]) -> Vec<(i64, String)> {
+    let play = |play: &[u8]| {
+        let (mut uri, mut at) = (String::new(), 0);
+        for f in wire::read(play) {
+            match f {
+                (1, wire::V::Bytes(b)) => uri = String::from_utf8_lossy(b).into(),
+                (4, wire::V::Bytes(b)) => {
+                    at = wire::read(b).iter().map(|f| match f { (1, wire::V::Int(s)) => *s as i64 * 1000, (2, wire::V::Int(ns)) => *ns as i64 / 1_000_000, _ => 0 }).sum();
+                }
+                _ => {}
+            }
+        }
+        (at > 0 && !uri.is_empty()).then_some((at, uri))
+    };
+    wire::read(b).iter().filter_map(|f| if let (1, wire::V::Bytes(b)) = f { play(b) } else { None }).collect()
+}
+
+/// A file from the PC as Spotify writes it: artist, album, title and seconds. Only its length matters here.
+fn own_file(uri: &str) -> Option<Arc<Track>> {
+    let secs: u32 = uri.strip_prefix("spotify:local:")?.rsplit(':').next()?.parse().ok()?;
+    Some(Arc::new(Track { uri: uri.into(), title: uri.into(), ms: secs.saturating_mul(1000), ..Default::default() }))
+}
+
 /// The folders in Spotify's list of places with local files: a packed file with each path behind its length.
 fn read_folders(b: &[u8]) -> Vec<String> {
     let mut raw = vec![];
@@ -1345,6 +1383,23 @@ pub fn note(s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pc_apps_log_is_read() {
+        let mut b = vec![];
+        for (uri, sec) in [("spotify:track:a", 1_798_000_000u64), ("spotify:local:x:y:z:61", 1_798_000_200)] {
+            let (mut time, mut play) = (vec![], vec![]);
+            wire::int(&mut time, 1, sec);
+            wire::int(&mut time, 2, 5_000_000);
+            wire::text(&mut play, 1, uri);
+            wire::text(&mut play, 2, "spotify:playlist:p");
+            wire::bytes(&mut play, 4, &time);
+            wire::bytes(&mut b, 1, &play);
+        }
+        assert_eq!(read_pc_log(&b), [(1_798_000_000_005, "spotify:track:a".to_owned()), (1_798_000_200_005, "spotify:local:x:y:z:61".to_owned())]);
+        assert!(read_pc_log(&b[..b.len() - 3]).len() == 1 && read_pc_log(&[]).is_empty());
+        assert_eq!(own_file("spotify:local:x:y:z:61").unwrap().ms, 61_000);
+    }
 
     #[test]
     fn plays_are_read_from_the_recents() {
