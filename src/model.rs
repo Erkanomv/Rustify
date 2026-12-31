@@ -38,6 +38,8 @@ pub enum Kind {
     Liked,
     Album,
     Artist,
+    /// A folder of playlists.
+    Folder,
 }
 
 /// A playlist, an album or the Liked Songs.
@@ -131,6 +133,9 @@ pub struct Tile {
     pub title: String,
     pub color: u32,
     pub cover: String,
+    /// The genre's page; without one the tile searches for its name.
+    #[serde(default)]
+    pub uri: String,
 }
 
 /// A sung line. `words` holds when each word starts and ends, and where it stands in the text (in UTF-16 units).
@@ -146,7 +151,12 @@ pub struct Line {
 pub enum Page {
     List(List),
     Artist(Artist),
+    /// A genre or the new releases: a name and rows of cards.
+    Shelves(Named, Vec<Shelf>),
 }
+
+/// The address of the page with new releases.
+pub const NEW: &str = "rustify:new";
 
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
 pub struct Found {
@@ -154,6 +164,7 @@ pub struct Found {
     pub artists: Vec<Card>,
     pub albums: Vec<Card>,
     pub playlists: Vec<Card>,
+    pub people: Vec<Card>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
@@ -172,6 +183,43 @@ pub struct LibItem {
     /// Shown on the account's profile.
     #[serde(default)]
     pub public: bool,
+    /// The folder it's in.
+    #[serde(default)]
+    pub within: String,
+    /// How many folders deep it's shown.
+    #[serde(skip)]
+    pub depth: u8,
+}
+
+/// What can be done with folders of playlists. A folder's address is `folder:` and its id.
+#[derive(Clone, Debug)]
+pub enum FolderEdit {
+    /// With its name and maybe a first playlist.
+    New(String, String, Option<String>),
+    /// Puts a playlist into a folder, or out of all of them if none is given.
+    Put(String, String),
+    Rename(String, String),
+    /// Takes the folder away. What was in it stays.
+    Drop(String),
+}
+
+/// Puts what is in an open folder behind it and leaves out what is in a closed one. Pinned ones stay on top.
+pub fn nested(mut v: Vec<LibItem>, open: &[String]) -> Vec<LibItem> {
+    fn put(from: &str, depth: u8, v: &[LibItem], open: &[String], out: &mut Vec<LibItem>) {
+        for i in v.iter().filter(|i| i.within == from) {
+            out.push(LibItem { depth, ..i.clone() });
+            if i.kind == Kind::Folder && depth < 8 && open.contains(&i.uri) {
+                put(&i.uri, depth + 1, v, open, out);
+            }
+        }
+    }
+    let folders: std::collections::HashSet<String> = v.iter().filter(|i| i.kind == Kind::Folder).map(|i| i.uri.clone()).collect();
+    for i in v.iter_mut().filter(|i| i.pinned || !folders.contains(&i.within)) {
+        i.within.clear();
+    }
+    let mut out = vec![];
+    put("", 0, &v, open, &mut out);
+    out
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
@@ -207,6 +255,8 @@ pub struct Settings {
     pub last_at: usize,
     pub last_ms: u32,
     pub last_ctx: Named,
+    /// What was queued by hand.
+    pub queue: Vec<Arc<Track>>,
     /// 0 recents, 1 recently added, 2 by name, 3 by creator, 4 as arranged by hand.
     pub lib_sort: u8,
     /// The library as arranged by hand.
@@ -215,6 +265,8 @@ pub struct Settings {
     pub pins: std::collections::HashMap<String, bool>,
     /// 0 list, 1 compact, 2 grid.
     pub lib_view: u8,
+    /// The folders that are unfolded.
+    pub open: Vec<String>,
     /// 0 off, 1 quiet, 2 normal, 3 loud.
     pub leveling: u8,
     /// Seconds in which songs blend, 0 for none.
@@ -259,10 +311,12 @@ impl Default for Settings {
             last_at: 0,
             last_ms: 0,
             last_ctx: Named::default(),
+            queue: vec![],
             lib_sort: 0,
             order: vec![],
             pins: Default::default(),
             lib_view: 0,
+            open: vec![],
             leveling: 2,
             crossfade: 0,
             autoplay: true,
@@ -423,6 +477,16 @@ mod tests {
         }
         assert_eq!(seen, [(1, false), (1, true), (2, false), (2, true), (0, false)]);
         assert_eq!((next_sort((5, true), 5), next_sort((1, true), 3)), ((0, false), (3, false)));
+    }
+
+    #[test]
+    fn folders_hold_their_playlists() {
+        let i = |uri: &str, kind, within: &str, pinned| LibItem { uri: uri.into(), kind, within: within.into(), pinned, ..Default::default() };
+        let v = vec![i("pin", Kind::Playlist, "f", true), i("a", Kind::Playlist, "f", false), i("f", Kind::Folder, "", false), i("g", Kind::Folder, "f", false), i("b", Kind::Playlist, "g", false), i("lost", Kind::Playlist, "x", false)];
+        let see = |open: &[&str]| nested(v.clone(), &open.iter().map(|s| s.to_string()).collect::<Vec<_>>()).iter().map(|i| format!("{}{}", i.uri, i.depth)).collect::<Vec<_>>().join(" ");
+        assert_eq!(see(&[]), "pin0 f0 lost0");
+        assert_eq!(see(&["f"]), "pin0 f0 a1 g1 lost0");
+        assert_eq!(see(&["f", "g"]), "pin0 f0 a1 g1 b2 lost0");
     }
 
     #[test]

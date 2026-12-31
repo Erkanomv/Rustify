@@ -13,6 +13,7 @@ mod stats;
 mod ui;
 mod update;
 mod views;
+mod watch;
 mod words;
 mod window;
 

@@ -72,14 +72,26 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> Vec<Rect> {
     if strip > 0.0 {
         banner(app, ui, rect(GAP, TOP, w - 2.0 * GAP, strip - GAP));
     }
-    if let Some(uri) = &app.lib_drag {
-        // the dragged entry travels with the cursor
-        let name = if uri == LIKED { "Liked Songs".to_owned() } else if uri == LOCAL { "Local files".into() } else { app.lib.items.iter().find(|i| i.uri == *uri).map_or(String::new(), |i| i.title.clone()) };
+    if app.sel.here != app.here {
+        app.sel = Default::default();
+    }
+    if app.lib_drag.is_some() || !app.song_drag.is_empty() {
+        // what is dragged travels with the cursor
+        let name = match &app.lib_drag {
+            Some(u) if u == LIKED => "Liked Songs".to_owned(),
+            Some(u) if u == LOCAL => "Local files".into(),
+            Some(u) => app.lib.items.iter().find(|i| i.uri == *u).map_or(String::new(), |i| i.title.clone()),
+            None if app.song_drag.len() == 1 => app.song_drag[0].title.clone(),
+            None => songs(app.song_drag.len()),
+        };
         let gw = (ui.g.width(&name, 14.0, W::Regular) + 24.0).min(260.0);
         let g = rect(ui.i.x + 14.0, ui.i.y + 10.0, gw, 32.0);
         ui.g.shadow(g, 4.0, 16.0, 6.0, 0.5);
         ui.g.round(g, 4.0, Color(0x3e3e3e, 1.0));
         ui.g.text(&name, 14.0, W::Regular, g.x + 12.0, g.cy(), gw - 24.0, WHITE);
+        if !ui.i.down {
+            app.song_drag.clear();
+        }
     }
     toast(app, ui, w, h);
     menu(app, ui, w, h);
@@ -302,6 +314,7 @@ fn top_bar(app: &mut App, ui: &mut Ui, w: f32) -> Vec<Rect> {
         if app.signed_in {
             items.extend([
                 item("New playlist", "plus", Act::Open(Sheet::New(vec![]))),
+                item("New folder", "folder", Act::Open(Sheet::Folder(None))),
                 item("Listen together", "friends", Act::Jam(false)),
                 line(),
                 item("Bigger", "zoom_in", Act::Zoom(app.set.zoom + 0.05)),
@@ -424,6 +437,14 @@ fn top_bar(app: &mut App, ui: &mut Ui, w: f32) -> Vec<Rect> {
             app.acts.push(Act::Right(3));
         }
         hot.push(Rect::centered(fx, cy, 36.0, 36.0));
+        let nx = fx - 40.0;
+        if nx - 20.0 > s.right() && app.signed_in {
+            let on = matches!(app.route(), Route::Page(u) if u == NEW);
+            if ui.icon_btn(id("new releases"), "bell", nx, cy, 18.0, if on { RUST } else { SUB }, "New releases").click {
+                app.acts.push(Act::Go(Route::Page(NEW.into())));
+            }
+            hot.push(Rect::centered(nx, cy, 36.0, 36.0));
+        }
     }
 
     if app.drop_open && app.field.focus {
@@ -650,14 +671,19 @@ fn lib_items(app: &App, filter: u8, find: &str) -> Vec<LibItem> {
         }
     }
     v.retain(|i| match filter {
-        1 => matches!(i.kind, Kind::Playlist | Kind::Liked),
+        1 => matches!(i.kind, Kind::Playlist | Kind::Liked | Kind::Folder),
         2 => i.kind == Kind::Artist,
         3 => i.kind == Kind::Album,
         _ => true,
     });
     v.retain(|i| q.is_empty() || i.title.to_lowercase().contains(&q) || i.owner.to_lowercase().contains(&q));
     match app.set.lib_sort {
-        0 => v.sort_by_cached_key(|i| (app.set.recent.iter().position(|u| *u == i.uri).unwrap_or(usize::MAX), std::cmp::Reverse(i.added))),
+        0 => {
+            // a folder is as recent as the last playlist played from it
+            let of: std::collections::HashMap<&str, &str> = app.lib.items.iter().filter(|i| !i.within.is_empty()).map(|i| (i.uri.as_str(), i.within.as_str())).collect();
+            let at = |u: &str| app.set.recent.iter().position(|r| r == u || of.get(r.as_str()) == Some(&u)).unwrap_or(usize::MAX);
+            v.sort_by_cached_key(|i| (at(&i.uri), std::cmp::Reverse(i.added)));
+        }
         1 => v.sort_by_key(|i| std::cmp::Reverse(i.added)),
         2 => v.sort_by_cached_key(|i| i.title.to_lowercase()),
         4 => {
@@ -673,6 +699,15 @@ fn lib_items(app: &App, filter: u8, find: &str) -> Vec<LibItem> {
 
 /// What can be done with a playlist, album or artist, wherever it's shown.
 fn thing_menu(app: &App, uri: &str, x: f32, y: f32) -> Act {
+    if uri.starts_with("folder:") {
+        return Act::Menu(x, y, vec![
+            item("Rename", "pen", Act::Open(Sheet::RenameFolder(uri.into()))),
+            item("Remove folder, keep playlists", "bin", Act::Folder(FolderEdit::Drop(uri.into()))),
+            line(),
+            item("New playlist", "plus", Act::Open(Sheet::New(vec![]))),
+            item("New folder", "folder", Act::Open(Sheet::Folder(None))),
+        ]);
+    }
     let mut m = vec![];
     let it = app.lib.items.iter().find(|i| i.uri == uri);
     let (kept, pinned) = (it.is_some(), it.is_some_and(|i| i.pinned));
@@ -696,6 +731,15 @@ fn thing_menu(app: &App, uri: &str, x: f32, y: f32) -> Act {
     if kept {
         m.push(if pinned { item("Unpin", "pin", Act::Pin(uri.into(), false)) } else { item("Pin to the top", "pin", Act::Pin(uri.into(), true)) });
     }
+    if let Some(i) = it.filter(|i| i.kind == Kind::Playlist) {
+        let mut to = vec![item("New folder", "plus", Act::Open(Sheet::Folder(Some(uri.into()))))];
+        if !i.within.is_empty() {
+            to.push(item("Take out of its folder", "x", Act::Folder(FolderEdit::Put(uri.into(), String::new()))));
+        }
+        let folders = app.lib.items.iter().filter(|f| f.kind == Kind::Folder && f.uri != i.within);
+        to.extend(folders.take(12).map(|f| item(&f.title, "folder", Act::Folder(FolderEdit::Put(uri.into(), f.uri.clone())))));
+        m.push(item("Move to a folder", "folder", Act::Menu(x, y, to)));
+    }
     if !mine && !own && kind != "user" {
         let (add, drop) = if kind == "artist" { ("Follow", "Unfollow") } else { ("Add to Your Library", "Remove from Your Library") };
         m.push(if kept { item(drop, "check_line", Act::Keep(uri.into(), false)) } else { item(add, "add", Act::Keep(uri.into(), true)) });
@@ -716,6 +760,10 @@ fn thing_menu(app: &App, uri: &str, x: f32, y: f32) -> Act {
 }
 
 fn lib_cover(ui: &mut Ui, i: &LibItem, r: Rect, a: f32) {
+    if i.kind == Kind::Folder {
+        ui.g.round(r, 4.0, HILITE.a(a));
+        return ui.g.icon("folder", Rect::centered(r.cx(), r.cy(), r.w * 0.45, r.w * 0.45), SUB.a(a));
+    }
     if i.kind == Kind::Liked { liked_cover(ui, r) } else if i.uri == LOCAL { local_cover(ui, r) } else { ui.pic(&i.cover, r, if i.kind == Kind::Artist { r.w / 2.0 } else { 4.0 }, a) }
 }
 
@@ -738,7 +786,10 @@ fn cover_of(ui: &mut Ui, l: &List, r: Rect) {
 fn library(app: &mut App, ui: &mut Ui, r: Rect) {
     ui.g.round(r, 8.0, BASE);
     let open = r.w > 72.0;
-    let items = lib_items(app, app.lib_filter, &app.lib_find.text);
+    let mut items = lib_items(app, app.lib_filter, &app.lib_find.text);
+    if app.lib_filter < 2 && app.lib_find.text.trim().is_empty() {
+        items = nested(items, &app.set.open);
+    }
     let active = match app.route() {
         Route::Page(u) => u.clone(),
         _ => String::new(),
@@ -829,11 +880,14 @@ fn library(app: &mut App, ui: &mut Ui, r: Rect) {
             let playing = app.p.ctx.uri == it.uri && app.p.cur.is_some();
             ui.g.text(&it.title, 13.0, W::Regular, c.x + 8.0, c.y + cw + 8.0, cw - 16.0, if playing { RUST } else { WHITE });
             lib_hit(app, ui, it, h, false);
+            drop_songs(app, ui, it, c, list);
         }
         let n = n as usize;
         let row = ((ui.i.y - y0) / ch).floor().max(0.0) as usize;
         let col = ((ui.i.x - r.x - 8.0) / cw + 0.5).floor().clamp(0.0, n as f32) as usize;
-        reorder(app, ui, &items, list, key, row * n + col, |g| {
+        let (fx, fy) = ((ui.i.x - r.x - 8.0) / cw, (ui.i.y - y0) / ch);
+        let on = (row * n + fx.max(0.0) as usize, (fx.fract() - 0.5).abs() < 0.3 && (fy.fract() - 0.4).abs() < 0.3);
+        reorder(app, ui, &items, list, key, row * n + col, on, |i| rect(r.x + 8.0 + (i % n) as f32 * cw, y0 + (i / n) as f32 * ch, cw, ch), |g| {
             // behind the last one of a row rather than in front of the next row's first
             let (gc, gr) = if g % n == 0 && g > 0 && col == n { (n, g / n - 1) } else { (g % n, g / n) };
             rect(r.x + 7.0 + gc as f32 * cw, y0 + gr as f32 * ch + 8.0, 2.0, cw - 16.0)
@@ -853,6 +907,13 @@ fn library(app: &mut App, ui: &mut Ui, r: Rect) {
             continue;
         }
         let h = ui.button(id(("lib", &it.uri)), rr);
+        drop_songs(app, ui, it, rr, list);
+        let deep = if open { it.depth as f32 * 16.0 } else { 0.0 };
+        let fold = open && it.kind == Kind::Folder;
+        if fold {
+            let caret = if app.set.open.contains(&it.uri) { "fold" } else { "unfold" };
+            ui.g.icon(caret, Rect::centered(rr.right() - 18.0, rr.cy(), 14.0, 14.0), if h.over { WHITE } else { SUB });
+        }
         let on = it.uri == active;
         let bg = if h.held { 0.04 } else { [0.0, 0.07, 0.10, 0.14][on as usize * 2 + h.over as usize] };
         if bg > 0.0 {
@@ -860,9 +921,9 @@ fn library(app: &mut App, ui: &mut Ui, r: Rect) {
         }
         if small {
             let playing = app.p.ctx.uri == it.uri && app.p.cur.is_some();
-            let w = ui.g.text(&it.title, 14.0, W::Regular, rr.x + 10.0, rr.cy(), rr.w * 0.62, if playing { RUST } else { WHITE });
+            let w = ui.g.text(&it.title, 14.0, W::Regular, rr.x + 10.0 + deep, rr.cy(), rr.w * 0.62 - deep, if playing { RUST } else { WHITE });
             let sub = if it.kind == Kind::Artist { "Artist" } else { &it.owner };
-            ui.g.text(&format!(" • {sub}"), 14.0, W::Regular, rr.x + 10.0 + w, rr.cy(), rr.w - w - 44.0, SUB);
+            ui.g.text(&format!(" • {sub}"), 14.0, W::Regular, rr.x + 10.0 + deep + w, rr.cy(), rr.w - deep - w - 44.0, SUB);
             if playing && app.p.playing {
                 ui.g.icon("vol2", Rect::centered(rr.right() - 14.0, rr.cy(), 14.0, 14.0), RUST);
             } else if it.pinned {
@@ -871,17 +932,18 @@ fn library(app: &mut App, ui: &mut Ui, r: Rect) {
             lib_hit(app, ui, it, h, false);
             continue;
         }
-        let c = rect(if open { rr.x + 8.0 } else { rr.cx() - 24.0 }, rr.y + 8.0, 48.0, 48.0);
+        let c = rect(if open { rr.x + 8.0 + deep } else { rr.cx() - 24.0 }, rr.y + 8.0, 48.0, 48.0);
         lib_cover(ui, it, c, 1.0);
         let playing = app.p.ctx.uri == it.uri && app.p.cur.is_some();
         if open {
             let tx = c.right() + 12.0;
-            let tw = rr.right() - tx - if playing && app.p.playing { 32.0 } else { 8.0 };
+            let tw = rr.right() - tx - if fold || playing && app.p.playing { 32.0 } else { 8.0 };
             ui.g.text(&it.title, 16.0, W::Regular, tx, rr.y + 21.0, tw, if playing { RUST } else { WHITE });
             let what = match it.kind {
                 Kind::Artist => "Artist".to_string(),
                 Kind::Album => format!("Album • {}", it.owner),
                 Kind::Liked | Kind::Playlist => format!("Playlist • {}", it.owner),
+                Kind::Folder => format!("Folder • {}", it.owner),
             };
             let mut sx = tx;
             if it.pinned {
@@ -892,7 +954,7 @@ fn library(app: &mut App, ui: &mut Ui, r: Rect) {
             if playing && app.p.playing {
                 ui.g.icon("vol2", Rect::centered(rr.right() - 18.0, rr.cy(), 16.0, 16.0), RUST);
             }
-            if h.over {
+            if h.over && !fold {
                 ui.g.round(c, 4.0, BLACK.a(0.5));
                 let now = playing && app.p.playing;
                 ui.g.icon(if now { "pause" } else { "play" }, Rect::centered(c.cx(), c.cy(), 24.0, 24.0), WHITE);
@@ -902,8 +964,10 @@ fn library(app: &mut App, ui: &mut Ui, r: Rect) {
         }
         lib_hit(app, ui, it, h, open && c.has(ui.i.x, ui.i.y));
     }
-    let gap = ((ui.i.y - y0) / rh + 0.5).floor().max(0.0) as usize;
-    reorder(app, ui, &items, list, key, gap, |g| rect(r.x + 10.0, y0 + g as f32 * rh - 1.0, r.w - 20.0, 2.0));
+    let f = ((ui.i.y - y0) / rh).max(0.0);
+    let on = (f as usize, (f.fract() - 0.5).abs() < 0.25);
+    let row = |i: usize| rect(r.x + 8.0, y0 + i as f32 * rh, r.w - 16.0, rh);
+    reorder(app, ui, &items, list, key, (f + 0.5) as usize, on, row, |g| rect(r.x + 10.0, y0 + g as f32 * rh - 1.0, r.w - 20.0, 2.0));
     ui.scrollbar(key, list, content);
     ui.pop();
     ui.g.corners(r, 8.0, BLACK);
@@ -912,7 +976,24 @@ fn library(app: &mut App, ui: &mut Ui, r: Rect) {
 const SORTS: [&str; 5] = ["Recents", "Recently added", "A to Z", "Creator", "Custom order"];
 
 /// While an entry is dragged: a line where it would land. Letting go puts it there. `gap` is the place under the cursor.
-fn reorder(app: &mut App, ui: &mut Ui, items: &[LibItem], list: Rect, key: u64, gap: usize, line: impl Fn(usize) -> Rect) {
+/// Songs dragged over a playlist of one's own go into it when they're let go.
+fn drop_songs(app: &mut App, ui: &mut Ui, it: &LibItem, r: Rect, list: Rect) {
+    let takes = it.kind == Kind::Liked || it.mine && it.kind == Kind::Playlist;
+    if app.song_drag.is_empty() || !takes || !r.has(ui.i.x, ui.i.y) || !list.has(ui.i.x, ui.i.y) {
+        return;
+    }
+    ui.g.outline(r, 6.0, 2.0, RUST);
+    if !ui.i.down {
+        let t = std::mem::take(&mut app.song_drag);
+        app.acts.push(if it.kind == Kind::Liked { Act::LikeAll(t, true) } else { Act::AddTo(it.uri.clone(), t) });
+        ui.more = true;
+    }
+}
+
+/// Moves the dragged entry between two others, or into a folder when it's held over the middle of one. `on` is the entry under the
+/// cursor and whether it's the middle of it.
+#[allow(clippy::too_many_arguments)]
+fn reorder(app: &mut App, ui: &mut Ui, items: &[LibItem], list: Rect, key: u64, gap: usize, on: (usize, bool), place: impl Fn(usize) -> Rect, line: impl Fn(usize) -> Rect) {
     let Some(uri) = app.lib_drag.clone() else { return };
     ui.cursor = Cursor::Arrow;
     if ui.i.down {
@@ -925,6 +1006,24 @@ fn reorder(app: &mut App, ui: &mut Ui, items: &[LibItem], list: Rect, key: u64, 
     // pinned ones stay among themselves
     let pins = items.iter().filter(|i| i.pinned).count();
     let gap = if items[from].pinned { gap.min(pins) } else { gap.clamp(pins, items.len()) };
+    let it = &items[from];
+    let listed = it.kind == Kind::Playlist && it.uri != LOCAL && !it.pinned;
+    let over = items.get(on.0).filter(|f| listed && on.1 && f.kind == Kind::Folder && list.has(ui.i.x, ui.i.y));
+    if let Some(f) = over {
+        ui.g.outline(place(on.0), 6.0, 2.0, RUST);
+        if !ui.i.down {
+            app.lib_drag = None;
+            ui.more = true;
+            if f.uri != it.within {
+                app.acts.push(Act::Folder(FolderEdit::Put(uri, f.uri.clone())));
+            }
+        }
+        return;
+    }
+    // the folder this gap lies in
+    let of = |i: usize| items.get(i).filter(|i| i.depth > 0).map_or("", |i| i.within.as_str());
+    let here = if it.depth > 0 && gap > 0 && of(gap - 1) == it.within { &it.within } else { of(gap) }.to_owned();
+    let within = if it.depth > 0 { it.within.clone() } else { String::new() };
     let moves = gap != from && gap != from + 1;
     if moves {
         ui.g.round(line(gap), 1.0, RUST);
@@ -936,6 +1035,9 @@ fn reorder(app: &mut App, ui: &mut Ui, items: &[LibItem], list: Rect, key: u64, 
             app.set.order = moved(all, &uri, items.get(gap).map(|i| i.uri.as_str()), gap.checked_sub(1).map(|i| items[i].uri.as_str()));
             app.set.lib_sort = 4;
             app.changed();
+            if listed && here != within {
+                app.acts.push(Act::Folder(FolderEdit::Put(uri, here)));
+            }
         }
         ui.more = true;
     }
@@ -948,6 +1050,15 @@ fn lib_hit(app: &mut App, ui: &mut Ui, it: &LibItem, h: Hit, on_cover: bool) {
     }
     if app.lib_drag.is_some() {
         return; // letting go isn't a click
+    }
+    if it.kind == Kind::Folder {
+        if h.click {
+            app.acts.push(Act::Fold(it.uri.clone()));
+        }
+        if h.right {
+            app.acts.push(thing_menu(app, &it.uri, ui.i.x, ui.i.y));
+        }
+        return;
     }
     if h.over {
         app.fetch(&it.uri); // by the time it's clicked, it's there
@@ -1030,6 +1141,14 @@ fn main_view(app: &mut App, ui: &mut Ui, r: Rect) {
         Route::Page(u) => match app.pages.get(&u).cloned() {
             Some(Page::List(l)) => list_page(app, ui, r, &l),
             Some(Page::Artist(a)) => artist_page(app, ui, r, &a),
+            Some(Page::Shelves(n, s)) => shelves_page(app, ui, r, &n, &s),
+            None if app.failed.contains(&u) => {
+                ui.g.text_mid("This page couldn't be loaded", 24.0, W::Bold, r.cx(), r.cy() - 44.0, WHITE);
+                ui.g.text_mid("Check your connection, then try again.", 16.0, W::Regular, r.cx(), r.cy() - 10.0, SUB);
+                if ui.chip(id("retry"), "Try again", r.cx() - 44.0, r.cy() + 34.0, false, None, true).0.click {
+                    app.acts.push(Act::Retry(u));
+                }
+            }
             None => pending(app, ui, r, &u),
         },
         Route::Setup => setup(app, ui, r),
@@ -1084,10 +1203,16 @@ fn list_page(app: &mut App, ui: &mut Ui, r: Rect, l: &List) {
     let rows_at = head + 96.0 + chips + 57.0;
     let songlist = app.shown(l);
     let tracks: &[Arc<Track>] = &songlist;
-    let content = rows_at + tracks.len() as f32 * 56.0 + 64.0;
+    let own = l.mine && l.kind == Kind::Playlist && app.list_find.text.trim().is_empty();
+    let ideas: Vec<Arc<Track>> = if own { app.ideas.get(&l.uri).map_or(vec![], |v| v.iter().take(IDEAS).cloned().collect()) } else { vec![] };
+    let ideas_at = rows_at + tracks.len().max(1) as f32 * 56.0 + 40.0;
+    let content = if ideas.is_empty() { rows_at + tracks.len() as f32 * 56.0 + 64.0 } else { ideas_at + 72.0 + ideas.len() as f32 * 56.0 + 48.0 };
     let key = main_key(app);
     let off = ui.scroll(key, r, content);
     let y = r.y - off;
+    if own && off + r.h > ideas_at - 400.0 {
+        app.fetch_ideas(l);
+    }
     let tint = tone(app, &l.cover, l.kind);
     let deep = tint.mix(BLACK, 0.62);
     let playing = app.p.ctx.uri == l.uri && app.p.playing;
@@ -1195,6 +1320,29 @@ fn list_page(app: &mut App, ui: &mut Ui, r: Rect, l: &List) {
         let rr = rect(row.x, y + rows_at + i as f32 * 56.0, row.w, 56.0);
         track_row(app, ui, rr, &cols, tracks, i, i + 1, &ctx);
     }
+    if !ideas.is_empty() && off + r.h > ideas_at {
+        let iy = y + ideas_at;
+        ui.g.text("Recommended", 24.0, W::Bold, row.x, iy + 14.0, row.w - 100.0, WHITE);
+        ui.g.text("Based on what's in this playlist", 14.0, W::Regular, row.x, iy + 42.0, row.w - 100.0, SUB);
+        let lw = ui.g.width("Refresh", 14.0, W::Bold);
+        if ui.link(id("ideas new"), "Refresh", 14.0, W::Bold, row.right() - lw, iy + 28.0, lw + 1.0, SUB).0.click {
+            app.acts.push(Act::Refresh(l.uri.clone()));
+        }
+        let from = Named { name: format!("Recommended for {}", l.title), uri: format!("ideas:{}", l.uri) };
+        for (i, t) in ideas.iter().enumerate() {
+            let rr = rect(row.x, iy + 72.0 + i as f32 * 56.0, row.w, 56.0);
+            if !ui.visible(rr) {
+                continue;
+            }
+            small_row(app, ui, rect(rr.x, rr.y, rr.w - 84.0, 56.0), &ideas, i, t, &from);
+            if ui.chip(id(("idea", &t.uri)), "Add", rr.right() - 60.0, rr.cy(), false, None, true).0.click {
+                app.acts.push(Act::AddTo(l.uri.clone(), vec![t.clone()]));
+                if let Some(v) = app.ideas.get_mut(&l.uri) {
+                    v.retain(|x| x.uri != t.uri);
+                }
+            }
+        }
+    }
     if tracks.is_empty() && !l.tracks.is_empty() {
         let s = format!("Nothing in here matches \u{201c}{}\u{201d}", app.list_find.text.trim());
         ui.g.text(&s, 16.0, W::Regular, r.x + p, y + rows_at + 28.0, row.w, SUB);
@@ -1248,7 +1396,8 @@ fn actions(app: &mut App, ui: &mut Ui, r: Rect, cy: f32, p: f32, uri: &str, play
     }
     let mut x = x + 32.0 + p;
     let mine = app.lib.items.iter().any(|i| i.uri == uri && i.mine);
-    if uri != LIKED && uri != LOCAL && !mine {
+    // shortcut: people can only be followed in Spotify itself, until its address for that is known
+    if uri != LIKED && uri != LOCAL && !mine && !uri.contains(":user:") {
         let on = app.kept(uri);
         if uri.contains(":artist:") {
             let (h, w) = ui.chip(id("page keep"), if on { "Following" } else { "Follow" }, x - 16.0, cy, false, None, true);
@@ -1378,8 +1527,19 @@ fn track_row(app: &mut App, ui: &mut Ui, r: Rect, cols: &Cols, tracks: &[Arc<Tra
     let key = id(("row", &ctx.uri, i));
     let h = ui.hit(key, r);
     let cur = app.is_cur(&t.uri);
-    if h.over {
-        ui.g.round(r, 4.0, Color(0xffffff, 0.10));
+    let chosen = app.sel.has(&ctx.uri, t);
+    if h.over || chosen {
+        ui.g.round(r, 4.0, WHITE.a(if chosen && h.over { 0.28 } else if chosen { 0.22 } else { 0.10 }));
+    }
+    let movable = !is_local(&t.uri) && !is_gone(&t.uri);
+    if h.held && ui.drag.is_none() && movable && (ui.i.x - ui.from.0).hypot(ui.i.y - ui.from.1) > 6.0 {
+        ui.drag = Some(key);
+        app.song_drag = if chosen { app.sel.sorted(tracks) } else { vec![t.clone()] };
+        app.song_drag.retain(|t| !is_local(&t.uri) && !is_gone(&t.uri));
+    }
+    if h.click && app.song_drag.is_empty() {
+        app.sel.click(&ctx.uri, app.here, tracks, i, ui.i.ctrl, ui.i.shift);
+        ui.more = true;
     }
     let cy = r.cy();
     let ix = r.x + 24.0;
@@ -1429,13 +1589,20 @@ fn track_row(app: &mut App, ui: &mut Ui, r: Rect, cols: &Cols, tracks: &[Arc<Tra
     }
     ui.g.text_right(&clock(t.ms), 14.0, W::Regular, r.right() - 45.0, cy, SUB);
     save_btn(app, ui, id((key, "like")), r.right() - 111.0, cy, 16.0, t, h.over);
-    if h.over && !gone && ui.icon_btn(id((key, "more")), "dots", r.right() - 25.0, cy, 20.0, SUB, "").click {
-        track_menu(app, t, ui.i.x - 180.0, ui.i.y + 8.0, &ctx.uri);
+    let at = if h.over && !gone && ui.icon_btn(id((key, "more")), "dots", r.right() - 25.0, cy, 20.0, SUB, "").click {
+        Some((ui.i.x - 180.0, ui.i.y + 8.0))
+    } else {
+        (h.right && !gone).then_some((ui.i.x, ui.i.y))
+    };
+    if let Some((x, y)) = at {
+        if chosen && app.sel.songs.len() > 1 {
+            songs_menu(app, app.sel.sorted(tracks), x, y, &ctx.uri);
+        } else {
+            app.sel.click(&ctx.uri, app.here, tracks, i, false, false);
+            track_menu(app, t, x, y, &ctx.uri);
+        }
     }
-    if h.right && !gone {
-        track_menu(app, t, ui.i.x, ui.i.y, &ctx.uri);
-    }
-    if h.double {
+    if h.double && !ui.i.ctrl && !ui.i.shift {
         start = Some(play);
     }
     if let Some(a) = start {
@@ -1465,17 +1632,35 @@ fn save_btn(app: &mut App, ui: &mut Ui, key: u64, cx: f32, cy: f32, size: f32, t
     }
 }
 
+/// What can be done with several songs at once.
+fn songs_menu(app: &mut App, mut t: Vec<Arc<Track>>, x: f32, y: f32, from: &str) {
+    t.retain(|t| !is_gone(&t.uri));
+    let mut m = vec![];
+    // files on the PC can only be queued
+    let real: Vec<_> = t.iter().filter(|t| !is_local(&t.uri)).cloned().collect();
+    if !real.is_empty() {
+        m.push(item(&format!("Add {} to playlist", songs(real.len())), "plus", Act::Open(Sheet::Pick(x, y, real.clone()))));
+        if app.lib.items.iter().any(|i| i.uri == from && i.mine) {
+            m.push(item("Remove from this playlist", "bin", Act::TakeFrom(from.into(), real.clone())));
+        }
+        let liked = real.iter().all(|t| app.liked.contains(&t.uri));
+        m.push(if liked { item("Remove from Liked Songs", "check_line", Act::LikeAll(real, false)) } else { item("Save to Liked Songs", "heart", Act::LikeAll(real, true)) });
+    }
+    m.push(item("Add to queue", "queue", Act::Queue(t)));
+    app.acts.push(Act::Menu(x, y, m));
+}
+
 fn track_menu(app: &mut App, t: &Arc<Track>, x: f32, y: f32, from: &str) {
     if is_local(&t.uri) {
-        return app.acts.push(Act::Menu(x, y, vec![item("Add to queue", "queue", Act::Queue(t.clone()))]));
+        return app.acts.push(Act::Menu(x, y, vec![item("Add to queue", "queue", Act::Queue(vec![t.clone()]))]));
     }
     let liked = app.liked.contains(&t.uri);
     let mut m = vec![item("Add to playlist", "plus", Act::Open(Sheet::Pick(x, y, vec![t.clone()])))];
     if app.lib.items.iter().any(|i| i.uri == from && i.mine) {
-        m.push(item("Remove from this playlist", "bin", Act::TakeFrom(from.into(), t.clone())));
+        m.push(item("Remove from this playlist", "bin", Act::TakeFrom(from.into(), vec![t.clone()])));
     }
     m.push(if liked { item("Remove from Liked Songs", "check_line", Act::Like(t.clone())) } else { item("Save to Liked Songs", "heart", Act::Like(t.clone())) });
-    m.push(item("Add to queue", "queue", Act::Queue(t.clone())));
+    m.push(item("Add to queue", "queue", Act::Queue(vec![t.clone()])));
     m.push(line());
     m.push(item("Similar music", "radio", Act::Radio(t.uri.clone())));
     for a in t.artists.iter().filter(|a| !a.uri.is_empty()).take(4) {
@@ -1649,9 +1834,27 @@ fn shelf(app: &mut App, ui: &mut Ui, x: f32, y: f32, w: f32, s: &Shelf, all: Opt
     height
 }
 
+fn shelves_page(app: &mut App, ui: &mut Ui, r: Rect, n: &Named, shelves: &[Shelf]) {
+    let p = pad(r.w);
+    let w = r.w - 2.0 * p;
+    let content = 112.0 + shelves.len() as f32 * (44.0 + card_grid(w).1 + CARD_TEXT + 24.0) + 32.0;
+    let key = main_key(app);
+    let y = r.y - ui.scroll(key, r, content);
+    ui.g.text(&n.name, 40.0, W::Black, r.x + p, y + 64.0, w, WHITE);
+    if shelves.is_empty() {
+        ui.g.text("Nothing here that Rustify can play", 16.0, W::Regular, r.x + p, y + 124.0, w, SUB);
+    }
+    let mut sy = y + 112.0;
+    for (i, s) in shelves.iter().enumerate() {
+        sy += shelf(app, ui, r.x + p, sy, w, s, Some(Route::Shelf(n.uri.clone(), i)));
+    }
+    ui.scrollbar(key, r, content);
+}
+
 fn shelf_page(app: &mut App, ui: &mut Ui, r: Rect, uri: &str, i: usize) {
     let shelves = match app.pages.get(uri) {
         Some(Page::Artist(a)) => a.shelves.clone(),
+        Some(Page::Shelves(_, s)) => s.clone(),
         _ => home_shelves(app),
     };
     let Some(s) = shelves.get(i) else { return };
@@ -1675,7 +1878,7 @@ fn as_card(i: &LibItem) -> Card {
         Kind::Artist => "Artist".into(),
         Kind::Playlist | Kind::Liked if i.owner == "Spotify" => "By Spotify".into(),
         Kind::Playlist | Kind::Liked => format!("By {}", i.owner),
-        Kind::Album => i.owner.clone(),
+        Kind::Album | Kind::Folder => i.owner.clone(),
     };
     Card { uri: i.uri.clone(), title: i.title.clone(), sub, cover: i.cover.clone(), round: i.kind == Kind::Artist }
 }
@@ -1703,6 +1906,7 @@ fn home(app: &mut App, ui: &mut Ui, r: Rect) {
     let w = r.w - 2.0 * p;
     // up to eight quick tiles: what was played last, then the rest of the library
     let mut tiles = lib_items(app, 0, "");
+    tiles.retain(|t| t.kind != Kind::Folder);
     tiles.sort_by_key(|t| app.set.recent.iter().position(|u| *u == t.uri).unwrap_or(usize::MAX));
     tiles.truncate(8);
     let cols = if w >= 900.0 { 4 } else { 2 };
@@ -1871,7 +2075,7 @@ fn browse(app: &mut App, ui: &mut Ui, r: Rect) {
         let tb = ui.g.block(&g.title, 18.0, W::Bold, cw - 16.0 - if g.cover.is_empty() { 16.0 } else { ch * 0.75 }, 3);
         ui.g.draw_block(&tb, t.x + 16.0, t.cy() - tb.h / 2.0, WHITE);
         if h.click {
-            app.acts.push(Act::Go(Route::Search(g.title.to_lowercase())));
+            app.acts.push(Act::Go(if g.uri.is_empty() { Route::Search(g.title.to_lowercase()) } else { Route::Page(g.uri.clone()) }));
         }
     }
     ui.scrollbar(key, r, content);
@@ -1883,7 +2087,7 @@ fn results(app: &mut App, ui: &mut Ui, r: Rect, q: &str) {
     let x = r.x + p;
     let Some(f) = app.found.get(q).cloned() else { return };
     let key = id((main_key(app), app.search_tab));
-    let shelves = [("Artists", 2u8, &f.artists), ("Albums", 3, &f.albums), ("Playlists", 4, &f.playlists)];
+    let shelves = [("Artists", 2u8, &f.artists), ("Albums", 3, &f.albums), ("Playlists", 4, &f.playlists), ("Profiles", 5, &f.people)];
     let (n, cw) = card_grid(w);
     let step = 44.0 + cw + CARD_TEXT + 24.0;
     let row = rect(x, 0.0, w, 56.0);
@@ -1962,7 +2166,7 @@ fn results(app: &mut App, ui: &mut Ui, r: Rect, q: &str) {
     // the filters stay put while the results scroll under them
     ui.g.fill(rect(r.x, r.y, r.w, 64.0), BASE);
     let mut cx = x;
-    for (i, label) in ["All", "Songs", "Artists", "Albums", "Playlists"].into_iter().enumerate() {
+    for (i, label) in ["All", "Songs", "Artists", "Albums", "Playlists", "Profiles"].into_iter().enumerate() {
         let (h, w) = ui.chip(id(("tab", i)), label, cx, r.y + 32.0, app.search_tab == i as u8, None, false);
         if h.click {
             app.search_tab = i as u8;
@@ -2619,9 +2823,30 @@ fn queue(app: &mut App, ui: &mut Ui, r: Rect) {
     y += 76.0;
     if !hand.is_empty() {
         ui.g.text("Next in queue", 16.0, W::Bold, x, y + 16.0, 300.0, WHITE);
+        let lw = ui.g.width("Clear", 14.0, W::Bold);
+        if ui.link(id("q clear"), "Clear", 14.0, W::Bold, r.right() - 16.0 - lw, y + 16.0, lw + 1.0, SUB).0.click {
+            app.acts.push(Act::ClearQueue);
+        }
         y += 40.0;
+        let top = y;
         for (i, t) in hand.iter().enumerate() {
-            row(app, ui, y, t, id(("q hand", i)), Act::Next, Some(Act::Unqueue(i)));
+            let k = id(("q hand", i));
+            row(app, ui, y, t, k, Act::PlayQueued(i), Some(Act::Unqueue(i)));
+            if ui.i.down && ui.drag.is_none() && rect(r.x + 8.0, y, r.w - 16.0, 64.0).has(ui.from.0, ui.from.1) && view.has(ui.from.0, ui.from.1) && (ui.i.y - ui.from.1).abs() > 6.0 {
+                ui.drag = Some(k);
+            }
+            if ui.drag == Some(k) {
+                // the line shows where the song would go
+                let to = (((ui.i.y - top) / 64.0 + 0.5).floor().max(0.0) as usize).min(hand.len());
+                ui.g.round(rect(r.x + 8.0, y, r.w - 16.0, 64.0), 4.0, WHITE.a(0.10));
+                if to != i && to != i + 1 {
+                    ui.g.round(rect(r.x + 16.0, top + to as f32 * 64.0 - 1.0, r.w - 32.0, 2.0), 1.0, RUST);
+                    if !ui.i.down {
+                        app.acts.push(Act::MoveQueue(i, to));
+                    }
+                }
+                ui.more |= !ui.i.down;
+            }
             y += 64.0;
         }
         y += 8.0;
@@ -3313,7 +3538,7 @@ fn sheet(app: &mut App, ui: &mut Ui, w: f32, h: f32) {
     let credits = if let Sheet::Credits(t) = &what { app.credits.get(&t.uri).cloned() } else { None };
     let (sw, sh) = match &what {
         Sheet::Rename(_) => (480.0, 272.0),
-        Sheet::New(_) => (480.0, 212.0),
+        Sheet::New(_) | Sheet::Folder(_) | Sheet::RenameFolder(_) => (480.0, 212.0),
         Sheet::Delete(..) => (440.0, 184.0),
         Sheet::Credits(_) => (440.0, credits.as_ref().map_or(140.0, |c| 96.0 + c.len() as f32 * CREDIT).clamp(140.0, h - 120.0)),
         _ => (460.0, if let Some(j) = &app.jam { 232.0 + j.people.len() as f32 * 28.0 } else { 252.0 }),
@@ -3329,6 +3554,8 @@ fn sheet(app: &mut App, ui: &mut Ui, w: f32, h: f32) {
     let title = match &what {
         Sheet::Rename(_) => "Edit details",
         Sheet::New(_) => "New playlist",
+        Sheet::Folder(_) => "New folder",
+        Sheet::RenameFolder(_) => "Rename this folder",
         Sheet::Delete(..) => "Delete this playlist?",
         Sheet::Credits(_) => "Credits",
         _ => "Listen together",
@@ -3340,7 +3567,7 @@ fn sheet(app: &mut App, ui: &mut Ui, w: f32, h: f32) {
     let foot = r.bottom() - 40.0;
     let enter = ui.i.keys.contains(&Key::Enter);
     match &what {
-        Sheet::Rename(_) | Sheet::New(_) => {
+        Sheet::Rename(_) | Sheet::New(_) | Sheet::Folder(_) | Sheet::RenameFolder(_) => {
             text_box(ui, &mut app.box_a, id("box a"), rect(x, r.y + 72.0, iw, 44.0), "Name");
             if matches!(what, Sheet::Rename(_)) {
                 text_box(ui, &mut app.box_b, id("box b"), rect(x, r.y + 132.0, iw, 44.0), "Description (optional)");
@@ -3351,6 +3578,8 @@ fn sheet(app: &mut App, ui: &mut Ui, w: f32, h: f32) {
             if (go || enter) && !name.is_empty() {
                 app.acts.push(match &what {
                     Sheet::New(t) => Act::Create(name, t.clone()),
+                    Sheet::Folder(first) => Act::Folder(FolderEdit::New(format!("folder:{:016x}", id((&name, crate::app::unix_now()))), name, first.clone())),
+                    Sheet::RenameFolder(f) => Act::Folder(FolderEdit::Rename(f.clone(), name)),
                     Sheet::Rename(u) => Act::Describe(u.clone(), name, app.box_b.text.trim().to_owned()),
                     _ => Act::Close,
                 });
@@ -3460,7 +3689,6 @@ fn pick(app: &mut App, ui: &mut Ui, (w, h): (f32, f32), (x, y): (f32, f32), t: &
     let key = id("pick list");
     let content = lists.len() as f32 * 48.0 + 4.0;
     let y0 = view.y - ui.scroll(key, view, content);
-    let one = t.first();
     for (i, l) in lists.iter().enumerate() {
         let rr = rect(r.x + 4.0, y0 + i as f32 * 48.0, 292.0, 48.0);
         if !ui.visible(rr) {
@@ -3472,16 +3700,17 @@ fn pick(app: &mut App, ui: &mut Ui, (w, h): (f32, f32), (x, y): (f32, f32), t: &
         }
         lib_cover(ui, l, rect(rr.x + 8.0, rr.y + 8.0, 32.0, 32.0), 1.0);
         ui.g.text(&l.title, 14.0, W::Regular, rr.x + 52.0, rr.cy(), 196.0, WHITE);
-        let inside = one.is_some_and(|t| if l.kind == Kind::Liked { app.liked.contains(&t.uri) } else { matches!(app.pages.get(&l.uri), Some(Page::List(p)) if p.tracks.iter().any(|x| x.uri == t.uri)) });
+        let has = |t: &Arc<Track>| if l.kind == Kind::Liked { app.liked.contains(&t.uri) } else { matches!(app.pages.get(&l.uri), Some(Page::List(p)) if p.tracks.iter().any(|x| x.uri == t.uri)) };
+        let inside = !t.is_empty() && t.iter().all(has);
         if inside {
             ui.g.icon("check_bg", Rect::centered(rr.right() - 20.0, rr.cy(), 16.0, 16.0), RUST);
             ui.g.icon("check", Rect::centered(rr.right() - 20.0, rr.cy(), 16.0, 16.0), BLACK);
         }
         if hit.click {
             app.acts.push(Act::Close);
-            match (l.kind, one) {
-                (Kind::Liked, Some(t)) => app.acts.push(Act::Like(t.clone())),
-                (_, Some(t)) if inside => app.acts.push(Act::TakeFrom(l.uri.clone(), t.clone())),
+            match (l.kind, inside) {
+                (Kind::Liked, _) => app.acts.push(Act::LikeAll(t.to_vec(), !inside)),
+                _ if inside => app.acts.push(Act::TakeFrom(l.uri.clone(), t.to_vec())),
                 _ => app.acts.push(Act::AddTo(l.uri.clone(), t.to_vec())),
             }
         }

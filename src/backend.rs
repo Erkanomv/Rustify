@@ -4,6 +4,7 @@ use crate::model::*;
 use crate::player::{Do, Player, Status, Tune};
 use crate::sound::{self, LOCAL, S, is_local};
 use crate::update::{News, Step};
+use crate::watch::{Look, Watch};
 use librespot_core::authentication::Credentials;
 use librespot_core::{Session, SessionConfig, SpotifyId};
 use librespot_protocol::autoplay_context_request::AutoplayContextRequest;
@@ -49,6 +50,8 @@ pub enum Cmd {
     Logout,
     Open(String),
     Search(String),
+    /// Songs that fit a playlist, leaving these out.
+    Suggest(String, Vec<String>),
     Home,
     Browse,
     Pic(String, u32),
@@ -64,11 +67,13 @@ pub enum Cmd {
     SetUp(String),
     ForgetKey,
     Outside(String, bool),
-    Like(String, bool),
+    Like(Vec<String>, bool),
     /// Follow, save or remove a playlist, album or artist.
     Keep(String, bool),
     AddTo(String, Vec<String>),
-    TakeFrom(String, String),
+    /// Songs to remove, each with which copy of it is meant.
+    TakeFrom(String, Vec<(String, usize)>),
+    Folder(FolderEdit),
     Create(String, Vec<String>),
     Describe(String, String, String),
     Public(String, bool),
@@ -118,6 +123,9 @@ pub enum Ev {
     Library(Library),
     Page(Page),
     Found(String, Found),
+    Suggest(String, Vec<Arc<Track>>),
+    /// This page couldn't be loaded.
+    NoPage(String),
     Pic(String, u32, Option<(Pixels, Option<u32>)>),
     Art(String, Vec<u8>),
     Lyrics(String, Vec<Line>),
@@ -155,6 +163,7 @@ struct Back {
     player: Player,
     tracks: Mutex<HashMap<String, Arc<Track>>>,
     from_disk: Mutex<HashSet<String>>,
+    watch: Mutex<Watch>,
     pages: Semaphore,
     pics: Semaphore,
     login_no: Mutex<u32>,
@@ -203,6 +212,7 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
         player,
         tracks: Mutex::new(HashMap::new()),
         from_disk: Mutex::new(HashSet::new()),
+        watch: Mutex::default(),
         pages: Semaphore::new(6),
         pics: Semaphore::new(12),
         login_no: Mutex::new(0),
@@ -210,6 +220,7 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
     });
     rt.spawn(b.clone().stay_connected());
     rt.spawn(b.clone().watch_plays());
+    rt.spawn(b.clone().time_plays());
     rt.spawn_blocking(trim_pictures);
     rt.spawn({
         let b = b.clone();
@@ -305,10 +316,15 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
             })),
             Cmd::Logout => b.logout(),
             Cmd::Open(uri) => drop(rt.spawn(async move { b.open(uri).await })),
+            Cmd::Suggest(uri, skip) => drop(rt.spawn(async move {
+                match b.suggest(&uri, &skip).await {
+                    Ok(t) => b.say(Ev::Suggest(uri, t)),
+                    Err(e) => note(&format!("suggestions: {e}")),
+                }
+            })),
             Cmd::Search(q) => drop(rt.spawn(async move {
-                match b.find(&q).await {
-                    Ok(f) => b.say(Ev::Found(q, f)),
-                    Err(e) => b.trouble("Search", e),
+                if let Err(e) = b.find(&q).await {
+                    b.trouble("Search", e);
                 }
             })),
             Cmd::Home => drop(rt.spawn(async move {
@@ -331,7 +347,8 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
             })),
             Cmd::Keep(uri, on) => drop(rt.spawn(async move { b.edit("Changing your library", &uri, b.keep(&uri, on)).await })),
             Cmd::AddTo(uri, songs) => drop(rt.spawn(async move { b.edit("Adding to the playlist", &uri, b.add_to(&uri, &songs)).await })),
-            Cmd::TakeFrom(uri, song) => drop(rt.spawn(async move { b.edit("Removing the song", &uri, b.take_from(&uri, &song)).await })),
+            Cmd::TakeFrom(uri, songs) => drop(rt.spawn(async move { b.edit("Removing the songs", &uri, b.take_from(&uri, &songs)).await })),
+            Cmd::Folder(e) => drop(rt.spawn(async move { b.edit("Changing the folder", "", b.folder(&e)).await })),
             Cmd::Describe(uri, name, desc) => drop(rt.spawn(async move { b.edit("Renaming the playlist", &uri, b.describe(&uri, &name, &desc)).await })),
             Cmd::Public(uri, on) => drop(rt.spawn(async move { b.edit("Changing who sees the playlist", &uri, b.public(&uri, on)).await })),
             Cmd::Create(name, songs) => drop(rt.spawn(async move {
@@ -419,8 +436,8 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
                 let l = b.lyrics(&t).await;
                 b.say(Ev::Lyrics(t.uri.clone(), l));
             })),
-            Cmd::Like(uri, on) => drop(rt.spawn(async move {
-                if let Err(e) = b.mark("collection", &uri, on).await {
+            Cmd::Like(uris, on) => drop(rt.spawn(async move {
+                if let Err(e) = b.mark("collection", &uris, on).await {
                     b.trouble("Saving that song", e);
                 }
             })),
@@ -606,6 +623,44 @@ impl Back {
         Ok(uris.iter().filter_map(|u| known.get(u).cloned()).collect())
     }
 
+    /// What is playing on the account right now, on whichever device. Looking registers nothing and changes nothing.
+    async fn look(&self) -> Res<Look> {
+        let s = self.session()?;
+        let token = s.login5().auth_token().await?;
+        let ask = http::Request::get(format!("{}/connect-state/v1/cluster?device_id={}", s.spclient().base_url().await?, s.device_id()))
+            .header(http::header::ACCEPT, "application/x-protobuf")
+            .header(http::header::AUTHORIZATION, format!("{} {}", token.token_type, token.access_token))
+            .header("client-token", s.spclient().client_token().await?);
+        let mut c = librespot_protocol::connect::Cluster::parse_from_bytes(&s.http_client().request_body(ask.body(Default::default())?).await?)?;
+        let p = c.player_state.take().unwrap_or_default();
+        // shortcut: Rustify's own player is known by its name, so another device called "Rustify" would be taken for it
+        let own = c.device.get(&c.active_device_id).is_some_and(|d| d.name == "Rustify");
+        Ok(Look { uri: p.track.uri.clone(), id: p.playback_id, own, playing: p.is_playing && !p.is_paused && !p.is_buffering, pos: p.position_as_of_timestamp, ts: p.timestamp, len: p.duration, now: c.server_timestamp_ms, device: c.active_device_id })
+    }
+
+    /// Times what other devices play: every ten seconds while one does, otherwise twice a minute.
+    async fn time_plays(self: Arc<Self>) {
+        let mut told = false;
+        loop {
+            let wait = match self.look().await {
+                Ok(l) => {
+                    told = false;
+                    let wait = if l.playing && !l.own { 10 } else { 30 };
+                    self.watch.lock().unwrap().see(l);
+                    wait
+                }
+                Err(e) => {
+                    if self.session().is_ok() && !told {
+                        note(&format!("live plays: {e}"));
+                        told = true;
+                    }
+                    if self.session().is_ok() { 45 } else { 3 }
+                }
+            };
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
+    }
+
     /// Looks once a minute for what was played on any device, in the list behind Spotify's own Recents page.
     async fn watch_plays(self: Arc<Self>) {
         let mut noted = block_in_place(|| load::<crate::stats::Stats>("stats.json")).map_or(0, |s| s.known_to);
@@ -654,7 +709,7 @@ impl Back {
         // anything else, like a file on the PC, still ends the song before it
         let named = |v: Vec<(i64, String)>| v.into_iter().map(|(at, uri)| (at, known.get(&uri).cloned().unwrap_or_else(|| Arc::new(Track { uri, ..Default::default() })))).collect::<Vec<_>>();
         let (starts, mut ends) = (named(starts), named(ends));
-        let mut plays = crate::stats::work_out(&starts, &ends);
+        let mut plays = crate::stats::work_out(&starts, &ends, &self.watch.lock().unwrap());
         plays.retain(|p| p.at >= noted - crate::stats::SLACK);
         ends.retain(|e| e.0 > noted && starts.first().is_none_or(|s| e.0 <= s.0 + 4000));
         Ok((ends, plays))
@@ -739,6 +794,7 @@ impl Back {
             Some("album") => self.album(&uri).await,
             Some("artist") => self.artist(&uri).await,
             Some("user") => self.profile(&uri).await,
+            Some("page" | "genre" | "new") => self.shelves(&uri).await,
             Some("collection") => self.liked().await.map(|(l, _)| l),
             _ => self.playlist(&uri).await,
         };
@@ -759,7 +815,10 @@ impl Back {
                     self.say(Ev::Page(p));
                 }
             }
-            Err(e) => note(&format!("{uri}: {e}")),
+            Err(e) => {
+                note(&format!("{uri}: {e}"));
+                self.say(Ev::NoPage(uri));
+            }
         }
     }
 
@@ -918,6 +977,8 @@ impl Back {
         let (albums, artists): (Vec<String>, Vec<String>) = (albums.into_iter().map(|x| x.0).collect(), artists.into_iter().map(|x| x.0).collect());
         let lists: Vec<_> = root.contents.items.iter().zip(&root.contents.meta_items).filter(|(i, m)| i.uri().contains(":playlist:") && !m.attributes.name().is_empty()).collect();
         let owners = lists.iter().map(|(_, m)| m.owner_username().to_owned()).collect();
+        let uris: Vec<&str> = root.contents.items.iter().map(|i| i.uri()).collect();
+        let (folders, within) = web::folders(&uris);
         let (names, albums_m, artists_m) = tokio::join!(self.names(owners), self.batch::<meta::Album>(ExtensionKind::ALBUM_V4, &albums), self.batch::<meta::Artist>(ExtensionKind::ARTIST_V4, &artists));
         let (albums_m, artists_m) = (albums_m.unwrap_or_default(), artists_m.unwrap_or_default());
         let mut items: Vec<LibItem> = lists
@@ -929,14 +990,18 @@ impl Back {
                 {
                     cover = l.cover;
                 }
-                LibItem { uri: i.uri().into(), title: m.attributes.name().into(), kind: Kind::Playlist, owner: names.get(m.owner_username()).cloned().unwrap_or_default(), cover, mine: m.owner_username() == me || m.attributes.collaborative(), public: i.attributes.public(), ..Default::default() }
+                LibItem { uri: i.uri().into(), title: m.attributes.name().into(), kind: Kind::Playlist, owner: names.get(m.owner_username()).cloned().unwrap_or_default(), cover, mine: m.owner_username() == me || m.attributes.collaborative(), public: i.attributes.public(), within: within.get(i.uri()).cloned().unwrap_or_default(), ..Default::default() }
             })
             .collect();
+        items.extend(folders.into_iter().map(|(uri, title, within, i)| {
+            let n = items.iter().filter(|x| x.within == uri).count();
+            LibItem { added: root.contents.items[i].attributes.timestamp() / 1000, owner: if n == 1 { "1 playlist".into() } else { format!("{n} playlists") }, uri, title, kind: Kind::Folder, within, ..Default::default() }
+        }).collect::<Vec<_>>());
         items.extend(artists.iter().filter_map(|u| artists_m.get(u).map(|a| artist_card(u.clone(), a))).map(|c| LibItem { uri: c.uri, title: c.title, kind: Kind::Artist, cover: c.cover, ..Default::default() }));
         items.extend(albums.iter().filter_map(|u| albums_m.get(u).map(|a| album_card(u.clone(), a))).map(|c| LibItem { uri: c.uri, title: c.title, kind: Kind::Album, owner: c.sub, cover: c.cover, ..Default::default() }));
         for i in &mut items {
             i.pinned = pins.contains(&i.uri);
-            i.added = added.get(&i.uri).copied().unwrap_or(0);
+            i.added = added.get(&i.uri).copied().unwrap_or(i.added);
         }
         let Page::List(l) = &page else { return Ok(()) };
         let lib = Library { me: format!("spotify:user:{me}"), face: face["image_url"].as_str().map(short).unwrap_or_default(), liked_pinned: pins.iter().any(|p| p.contains(":collection")), user: names.get(&me).cloned().unwrap_or(l.owner.name.clone()), items, liked: l.tracks.iter().map(|t| t.uri.clone()).collect() };
@@ -1534,15 +1599,21 @@ mod tests {
         send(Cmd::Home);
         wait("home", 12, &mut |e| if let Ev::Home(h) = e { Some(format!("{:?}", h.iter().map(|s| s.cards.len()).collect::<Vec<_>>())) } else { None });
         send(Cmd::Browse);
-        wait("browse", 25, &mut |e| if let Ev::Browse(t) = e { Some(format!("{} tiles, {} with pictures", t.len(), t.iter().filter(|t| !t.cover.is_empty()).count())) } else { None });
+        let mut genre = NEW.to_owned();
+        wait("browse", 25, &mut |e| if let Ev::Browse(t) = e { genre = t.get(8).map_or(genre.clone(), |t| t.uri.clone()); Some(format!("{} tiles, {} with pictures", t.len(), t.iter().filter(|t| !t.cover.is_empty()).count())) } else { None });
         let mut album = String::new();
         for q in ["hello", "daft punk", "zzqqxxyy"] {
             send(Cmd::Search(q.into()));
+            let mut quick = true; // the quick answer comes first
             wait("search", 12, &mut |e| match e {
                 Ev::Found(_, f) => {
+                    if std::mem::take(&mut quick) {
+                        println!("  first {} songs", f.tracks.len());
+                        return None;
+                    }
                     album = f.albums.first().map_or(album.clone(), |a| a.uri.clone());
                     let pics = f.tracks.iter().filter(|t| !t.cover.is_empty()).count();
-                    Some(format!("{} songs ({pics} covers), {} artists, {} albums, {} playlists", f.tracks.len(), f.artists.len(), f.albums.len(), f.playlists.len()))
+                    Some(format!("{} songs ({pics} covers), {} artists, {} albums, {} playlists, {} people", f.tracks.len(), f.artists.len(), f.albums.len(), f.playlists.len(), f.people.len()))
                 }
                 Ev::Say(s) => Some(s),
                 _ => None,
@@ -1557,6 +1628,18 @@ mod tests {
                     _ => None,
                 });
             }
+        }
+        for uri in [genre, NEW.into(), "spotify:page:nothing".into()] {
+            send(Cmd::Open(uri));
+            wait("shelves", 12, &mut |e| match e {
+                Ev::Page(Page::Shelves(n, s)) => Some(format!("{}, cards {:?}, covers {}", !n.name.is_empty(), s.iter().map(|s| s.cards.len()).collect::<Vec<_>>(), s.iter().flat_map(|s| &s.cards).filter(|c| !c.cover.is_empty()).count())),
+                Ev::NoPage(_) => Some("no such page".into()),
+                _ => None,
+            });
+        }
+        if let Some(i) = lib.items.iter().find(|i| i.mine && i.kind == Kind::Playlist) {
+            send(Cmd::Suggest(i.uri.clone(), vec![]));
+            wait("suggestions", 12, &mut |e| if let Ev::Suggest(_, t) = e { Some(t.len().to_string()) } else { None });
         }
         let mut songs = vec![];
         send(Cmd::Open(crate::app::LIKED.into()));
@@ -1626,13 +1709,14 @@ mod tests {
             let mut left = vec![];
             for _ in 0..8 {
                 let Some(l) = erx.iter().find_map(|e| if let Ev::Library(l) = e { Some(l) } else { None }) else { return };
-                left = l.items.into_iter().filter(|i| i.mine && ["Rustify test", "Rustify test 2"].contains(&i.title.as_str())).map(|i| i.uri).collect::<Vec<_>>();
+                left = l.items.into_iter().filter(|i| (i.mine || i.kind == Kind::Folder) && ["Rustify test", "Rustify test 2"].contains(&i.title.as_str())).map(|i| i.uri).collect::<Vec<_>>();
                 match left.first() {
+                    Some(u) if u.starts_with("folder:") => send(Cmd::Folder(FolderEdit::Drop(u.clone()))),
                     Some(u) => send(Cmd::Keep(u.clone(), false)), // answers with a new library
                     None => break,
                 }
             }
-            println!("test playlists left in the account: {}", left.len());
+            println!("test playlists and folders left in the account: {}", left.len());
         };
         clean(&erx);
         let mut uri = String::new();
@@ -1643,13 +1727,29 @@ mod tests {
         let mine = |e: &Ev, f: &dyn Fn(&List) -> bool| matches!(e, Ev::Page(Page::List(l)) if l.uri == uri && f(l));
         send(Cmd::AddTo(uri.clone(), vec![song(1)]));
         wait("add", &mut |e| mine(&e, &|l| l.tracks.len() == 2 && l.mine));
-        send(Cmd::TakeFrom(uri.clone(), song(0)));
+        send(Cmd::TakeFrom(uri.clone(), vec![(song(0), 0)]));
         wait("take out", &mut |e| mine(&e, &|l| l.tracks.len() == 1 && l.tracks[0].uri == song(1)));
         send(Cmd::Describe(uri.clone(), "Rustify test 2".into(), "x & y".into()));
         wait("rename", &mut |e| mine(&e, &|l| l.title == "Rustify test 2" && l.desc.starts_with('x')));
         for on in [true, false] {
             send(Cmd::Public(uri.clone(), on));
             wait(if on { "public" } else { "private" }, &mut |e| matches!(e, Ev::Library(l) if l.items.iter().any(|i| i.uri == uri && i.public == on)));
+        }
+        let f = "folder:52757374696679aa".to_owned();
+        let steps = [
+            ("new folder", FolderEdit::New(f.clone(), "Rustify test".into(), Some(uri.clone())), f.as_str(), "Rustify test"),
+            ("out of it", FolderEdit::Put(uri.clone(), String::new()), "", "Rustify test"),
+            ("into it", FolderEdit::Put(uri.clone(), f.clone()), &f, "Rustify test"),
+            ("rename folder", FolderEdit::Rename(f.clone(), "Rustify test 2".into()), &f, "Rustify test 2"),
+            ("drop folder", FolderEdit::Drop(f.clone()), "", ""),
+        ];
+        for (what, e, within, name) in steps {
+            send(Cmd::Folder(e));
+            wait(what, &mut |e| {
+                let Ev::Library(l) = e else { return false };
+                let (list, folder) = (l.items.iter().find(|i| i.uri == uri), l.items.iter().find(|i| i.uri == f));
+                list.is_some_and(|i| i.within == within) && folder.map_or("", |f| &f.title) == name
+            });
         }
         // an album nobody has saved here, in and out again
         let album = "spotify:album:4LH4d3cOWNNsVw41Gqt2kv";

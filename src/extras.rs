@@ -49,6 +49,7 @@ impl Extras {
                 &mut a.top
             }
             Page::List(l) => &mut l.tracks,
+            Page::Shelves(..) => return,
         };
         for t in tracks {
             let id = t.uri.rsplit(':').next().unwrap_or_default();

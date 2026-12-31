@@ -39,12 +39,15 @@ Coming from the Spotify app? **Settings > Import from the Spotify app** brings o
 
 ## What it does
 
-- **Library:** pins, sorting, your own order by dragging, and list, compact or grid view
-- **Playlists:** make, rename and delete them, add or remove songs, search inside them and sort them
+- **Library:** pins, sorting, folders, your own order by dragging, and list, compact or grid view
+- **Finding music:** search for songs, artists, albums, anyone's playlists and profiles, a page for every genre, and new releases from artists you follow
+- **Playlists:** make, rename and delete them, add or remove songs, search inside them, sort them, and get songs recommended that fit
+- **Several songs at once:** choose them with Ctrl, Shift or Ctrl + A, then add, save, queue or remove them, or drag them onto a playlist
+- **Queue:** reorder it by dragging or clear it. It's still there after a restart
 - **Lyrics:** a full page that fills in word by word where the timing is known
 - **Beside the song:** a lyrics preview, the artist, the credits and what plays next
 - **Mini player:** a small window that stays on top
-- **Listening stats:** minutes, top songs and top artists for each week. They're live and count every device, from Spotify's own log of your plays, which goes back about two weeks. For older weeks, open the [listening history](https://www.spotify.com/account/privacy/) Spotify sends you.
+- **Listening stats:** minutes, top songs and top artists for each week. They're live and count every device, from Spotify's own log of your plays, which goes back about two weeks. While Rustify is open it also times what plays on your other devices. For older weeks, open the [listening history](https://www.spotify.com/account/privacy/) Spotify sends you.
 - **Friend activity:** what the people you follow play, if Spotify passes it on
 - **Sound:** a six-band equalizer with presets, volume levelling and crossfade
 - **Local files:** music from your PC, also inside your playlists
@@ -53,7 +56,7 @@ Coming from the Spotify app? **Settings > Import from the Spotify app** brings o
 
 Crossfade and joining a Jam are new and hardly tested.
 
-**Not included:** podcasts, music videos, playing on other devices, lossless audio and playlist folders.
+**Not included:** podcasts, music videos, playing on other devices, lossless audio and following people.
 
 ## Keys
 
@@ -64,6 +67,8 @@ Crossfade and joining a Jam are new and hardly tested.
 | Ctrl + Up / Down | Volume |
 | Ctrl + K | Search |
 | Ctrl + S / R | Shuffle or repeat |
+| Ctrl + A | Choose every song on the page |
+| Esc | Choose none |
 | Ctrl + Plus / Minus / 0 | Zoom |
 | Alt + Left / Right | Back or forward |
 

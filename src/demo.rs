@@ -81,8 +81,15 @@ fn home() -> Vec<Shelf> {
 }
 
 fn library() -> Library {
-    let item = |uri: String, title: &str, kind, owner: &str, cover: usize| LibItem { uri, title: title.into(), kind, owner: owner.into(), cover: format!("demo:{cover}"), added: 1_790_000_000 - cover as i64 * 1000, pinned: cover == 42 || cover == 21, mine: owner == "Robin", public: true };
+    let item = |uri: String, title: &str, kind, owner: &str, cover: usize| LibItem { uri, title: title.into(), kind, owner: owner.into(), cover: format!("demo:{cover}"), added: 1_790_000_000 - cover as i64 * 1000, pinned: cover == 42 || cover == 21, mine: owner == "Robin", public: true, ..Default::default() };
     let mut items: Vec<_> = (0..9).map(|i| item(format!("spotify:playlist:demo{i}"), LISTS[i], Kind::Playlist, if i % 3 == 1 { "Spotify" } else { "Robin" }, i + 40)).collect();
+    items.push(LibItem { owner: "2 playlists".into(), ..item("folder:1".into(), "Road trips", Kind::Folder, "", 3) });
+    for i in [4, 7] {
+        items[i].within = "folder:1".into();
+    }
+    for i in items.iter_mut().filter(|i| i.owner == "Robin") {
+        i.mine = true;
+    }
     items.extend((0..5).map(|i| item(format!("spotify:artist:demo{i}"), ARTISTS[i], Kind::Artist, "", i + 20)));
     items.extend((0..6).map(|i| item(format!("spotify:album:demo{i}"), ALBUMS[i], Kind::Album, ARTISTS[i], i)));
     Library { user: "Robin".into(), me: "spotify:user:robin".into(), face: "demo:27".into(), liked_pinned: false, items, liked: (0..60).step_by(3).map(|i| format!("spotify:track:demo{i}")).collect() }
@@ -98,6 +105,7 @@ fn search(q: &str) -> Found {
         artists: page_cards(&ARTISTS, "artist", 20, true),
         albums: page_cards(&ALBUMS, "album", 0, false),
         playlists: page_cards(&LISTS, "playlist", 40, false),
+        people: vec![],
     }
 }
 
@@ -180,7 +188,7 @@ pub fn run(rx: std::sync::mpsc::Receiver<Cmd>, ev: Sender<Ev>, wake: impl Fn()) 
             Ok(Cmd::Home) => Ev::Home(home()),
             Ok(Cmd::Browse) => {
                 let tiles = [("Late night", 0x503750), ("Loud guitars", 0x8c1932), ("Morning coffee", 0xa56752), ("Road songs", 0x0d73ec), ("Rainy days", 0x477d95), ("New faces", 0xe8115b), ("Study room", 0x608108), ("Dance floor", 0x7358ff), ("Quiet piano", 0x1e3264), ("Gym", 0x777777), ("Old gold", 0xbc5900), ("Festival", 0xdc148c)];
-                Ev::Browse(tiles.iter().enumerate().map(|(i, (t, c))| Tile { title: t.to_string(), color: *c, cover: format!("demo:{}", i + 70) }).collect())
+                Ev::Browse(tiles.iter().enumerate().map(|(i, (t, c))| Tile { title: t.to_string(), color: *c, cover: format!("demo:{}", i + 70), uri: String::new() }).collect())
             }
             Ok(Cmd::Credits(u, _)) => Ev::Credits(u, [("Nova Lane", "Main Artist • Background Vocalist • Composer", "spotify:artist:demo0"), ("R. Made-Up", "Composer • Lyricist", ""), ("Paula Harbor", "Producer", "")].map(|(a, b, c)| Credit { name: a.into(), roles: b.into(), uri: c.into() }).to_vec()),
             Ok(Cmd::Friends) => {
@@ -188,6 +196,7 @@ pub fn run(rx: std::sync::mpsc::Receiver<Cmd>, ev: Sender<Ev>, wake: impl Fn()) 
                 let f = |i: usize, name: &str, ago: i64| { let t = track(i * 5); Friend { uri: format!("spotify:user:demo{i}"), name: name.into(), pic: format!("demo:{}", i + 90), song: Some((Named { name: t.title.clone(), uri: t.uri.clone() }, t.artist_line(), Named { name: LISTS[i].into(), uri: format!("spotify:playlist:demo{i}") })), at: now - ago, recent: String::new() } };
                 Ev::Friends(vec![f(1, "Sam", 40), f(2, "Alex", 2400), Friend { song: None, recent: "Nova Lane, Echo Orchard".into(), ..f(3, "Charlie", 0) }])
             }
+            Ok(Cmd::Suggest(u, _)) => Ev::Suggest(u, (24..44).map(|i| Arc::new(track(i))).collect()),
             Ok(Cmd::Jam(true)) => Ev::Jam(Some(crate::backend::Jam { id: "1".into(), link: "https://example.com/jam/demo".into(), people: vec!["Robin".into(), "Sam".into()], mine: true })),
             Ok(Cmd::Scan(_)) => Ev::Page(Page::List(List { uri: crate::sound::LOCAL.into(), label: "On this PC".into(), title: "Local files".into(), total: 9, tracks: (0..9).map(|i| Arc::new(track(i))).collect(), ..Default::default() })),
             Ok(_) => continue,

@@ -34,6 +34,56 @@ fn home(v: &Value) -> Vec<Shelf> {
     out
 }
 
+/// The newer services answer with things of many kinds in the same wrapping. None for what Rustify can't open.
+fn thing(v: &Value) -> Option<Card> {
+    let d = &v["data"];
+    let uri = d["uri"].as_str()?.to_owned();
+    if !opens(&uri) && !uri.starts_with("spotify:user:") {
+        return None;
+    }
+    let pic = [&d["coverArt"], &d["images"]["items"][0], &d["visuals"]["avatarImage"], &d["avatar"]].into_iter().find_map(|p| {
+        // the biggest that isn't bigger than needed; playlists don't say how big theirs is
+        let all = || list(&p["sources"]);
+        all().filter(|s| s["width"].as_u64().is_some_and(|w| w <= 320)).max_by_key(|s| s["width"].as_u64()).or(all().next())?["url"].as_str()
+    });
+    let names = list(&d["artists"]["items"]).map(|a| text(&a["profile"]["name"])).collect::<Vec<_>>().join(", ");
+    let (round, sub) = match uri.split(':').nth(1)? {
+        "artist" => (true, "Artist".into()),
+        "user" => (true, "Profile".into()),
+        "album" => (false, d["date"]["year"].as_u64().map_or(names.clone(), |y| format!("{y} • {names}"))),
+        _ => (false, Some(text(&d["ownerV2"]["data"]["name"])).filter(|n| !n.is_empty()).map(|n| format!("By {n}")).unwrap_or_default()),
+    };
+    let title = [&d["name"], &d["profile"]["name"], &d["displayName"]].into_iter().find_map(|n| n.as_str())?.to_owned();
+    Some(Card { uri, title, sub, cover: short(pic.unwrap_or_default()), round })
+}
+
+fn genre(v: &Value) -> Vec<Shelf> {
+    let shelf = |s: &Value| Shelf { title: text(&s["data"]["title"]["transformedLabel"]), cards: list(&s["sectionItems"]["items"]).filter_map(|i| thing(&i["content"])).collect() };
+    list(&v["browse"]["sections"]["items"]).map(shelf).filter(|s| !s.cards.is_empty()).collect()
+}
+
+/// New releases of followed artists, by how long they've been out. `now` in seconds.
+fn releases(v: &Value, now: i64) -> Vec<Shelf> {
+    let mut out: Vec<Shelf> = ["This week", "This month", "Earlier"].map(|t| Shelf { title: t.into(), cards: vec![] }).into();
+    for i in list(&v["whatsNewFeedItems"]["items"]) {
+        let day = i["content"]["data"]["date"]["isoString"].as_str().and_then(|d| Some(crate::stats::days(d.get(..4)?.parse().ok()?, d.get(5..7)?.parse().ok()?, d.get(8..10)?.parse().ok()?)));
+        if let Some(c) = thing(&i["content"]) {
+            let age = now / 86_400 - day.unwrap_or(0) as i64;
+            out[if age < 7 { 0 } else if age < 31 { 1 } else { 2 }].cards.push(c);
+        }
+    }
+    out.retain(|s| !s.cards.is_empty());
+    out
+}
+
+/// The full results, with the songs that are on the screen already left where they are.
+fn fill_in(quick: Found, mut all: Found) -> Found {
+    let more = std::mem::replace(&mut all.tracks, quick.tracks);
+    let new: Vec<_> = more.into_iter().filter(|t| !all.tracks.iter().any(|x| x.uri == t.uri)).collect();
+    all.tracks.extend(new);
+    all
+}
+
 fn item(uri: &str) -> pl::Item {
     let attributes = pl::ItemAttributes { timestamp: Some(crate::app::unix_now() * 1000), ..Default::default() };
     pl::Item { uri: Some(uri.into()), attributes: MessageField::some(attributes), ..Default::default() }
@@ -50,11 +100,109 @@ fn rem(at: usize, uri: &str) -> pl::Op {
     pl::Op { kind: Some(EnumOrUnknown::new(pl::op::Kind::REM)), rem: MessageField::some(r), ..Default::default() }
 }
 
+fn mov(from: usize, to: usize) -> pl::Op {
+    let m = pl::Mov { from_index: Some(from as i32), length: Some(1), to_index: Some(to as i32), ..Default::default() };
+    pl::Op { kind: Some(EnumOrUnknown::new(pl::op::Kind::MOV)), mov: MessageField::some(m), ..Default::default() }
+}
+
+/// The account's list of playlists marks where a folder begins, with its name, and where it ends.
+fn folder_start(uri: &str) -> Option<(String, String)> {
+    let (id, name) = uri.strip_prefix("spotify:start-group:")?.split_once(':')?;
+    let (mut raw, mut b) = (vec![], name.bytes());
+    while let Some(c) = b.next() {
+        let hex = |c: Option<u8>| c.and_then(|c| (c as char).to_digit(16)).unwrap_or(0) as u8;
+        raw.push(match c {
+            b'+' => b' ',
+            b'%' => hex(b.next()) * 16 + hex(b.next()),
+            c => c,
+        });
+    }
+    Some((format!("folder:{id}"), String::from_utf8_lossy(&raw).into_owned()))
+}
+
+fn folder_uri(id: &str, name: &str) -> String {
+    let name: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else if b == b' ' { "+".into() } else { format!("%{b:02X}") }).collect();
+    format!("spotify:start-group:{id}:{name}")
+}
+
+/// The folders in the list as (address, name, the folder it's in, place), and the folder of every playlist that has one.
+pub(super) fn folders<'a>(uris: &[&'a str]) -> (Vec<(String, String, String, usize)>, HashMap<&'a str, String>) {
+    let (mut all, mut of, mut path) = (vec![], HashMap::new(), Vec::<String>::new());
+    for (i, u) in uris.iter().enumerate() {
+        let here = path.last().cloned().unwrap_or_default();
+        if let Some((id, name)) = folder_start(u) {
+            path.push(id.clone());
+            all.push((id, name, here, i));
+        } else if u.starts_with("spotify:end-group:") {
+            path.pop();
+        } else if !here.is_empty() {
+            of.insert(*u, here);
+        }
+    }
+    (all, of)
+}
+
+/// The steps that make a change to the folders.
+fn arrange(uris: &[&str], e: &FolderEdit) -> Option<Vec<pl::Op>> {
+    let raw = |f: &str| f.trim_start_matches("folder:").to_owned();
+    let start = |f: &str| uris.iter().position(|u| u.starts_with(&format!("spotify:start-group:{}:", raw(f))));
+    let at = |uri: &str| uris.iter().position(|u| *u == uri);
+    Some(match e {
+        FolderEdit::New(f, name, first) => {
+            let mut ops = vec![add(&[folder_uri(&raw(f), name), format!("spotify:end-group:{}", raw(f))], true)];
+            if let Some(i) = first.as_ref().and_then(|u| at(u)) {
+                ops.push(mov(i + 2, 1));
+            }
+            ops
+        }
+        FolderEdit::Put(uri, f) => {
+            let from = at(uri)?;
+            let to = if f.is_empty() {
+                // in front of the outermost folder it's in
+                let (mut depth, mut outer) = (0, None);
+                for (i, u) in uris[..from].iter().enumerate() {
+                    if u.starts_with("spotify:start-group:") {
+                        if depth == 0 {
+                            outer = Some(i);
+                        }
+                        depth += 1;
+                    } else if u.starts_with("spotify:end-group:") {
+                        depth -= 1;
+                    }
+                }
+                outer.filter(|_| depth > 0)?
+            } else {
+                start(f)? + 1
+            };
+            if from == to { vec![] } else { vec![mov(from, to)] }
+        }
+        FolderEdit::Rename(f, name) => {
+            let i = start(f)?;
+            let mut new = add(&[folder_uri(&raw(f), name)], false);
+            if let Some(a) = new.add.as_mut() {
+                (a.add_last, a.from_index) = (None, Some(i as i32));
+            }
+            vec![rem(i, uris[i]), new]
+        }
+        FolderEdit::Drop(f) => {
+            let (i, end) = (start(f)?, at(&format!("spotify:end-group:{}", raw(f)))?);
+            vec![rem(end, uris[end]), rem(i, uris[i])]
+        }
+    })
+}
+
 /// The part of a Jam link that names the Jam.
 fn jam_token(s: &str) -> Option<&str> {
     let t = s.split_once("socialsession/").or(s.split_once("socialsession:"))?.1;
     let t = &t[..t.find(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c)).unwrap_or(t.len())];
     (!t.is_empty()).then_some(t)
+}
+
+/// Where these songs are, the last one first, so taking one out doesn't move the others. A song listed twice is two places.
+fn places(all: &[&str], songs: &[(String, usize)]) -> Vec<usize> {
+    let mut at: Vec<usize> = songs.iter().filter_map(|(s, n)| all.iter().enumerate().filter(|(_, u)| *u == s).nth(*n)).map(|(i, _)| i).collect();
+    at.sort_unstable_by(|a, b| b.cmp(a));
+    at
 }
 
 fn describe(name: &str, desc: &str) -> pl::ListAttributes {
@@ -67,6 +215,52 @@ impl Back {
         Ok(serde_json::from_slice(&s.spclient().request_as_json(&http::Method::GET, path, None, None).await?)?)
     }
 
+    /// One of the questions the newer services know by the fingerprint of its text.
+    async fn ask(&self, name: &str, print: &str, about: Value) -> Res<Value> {
+        let s = self.session()?;
+        let body = serde_json::to_vec(&serde_json::json!({"variables": about, "operationName": name, "extensions": {"persistedQuery": {"version": 1, "sha256Hash": print}}}))?;
+        let mut v = self.post(&s, "https://api-partner.spotify.com/pathfinder/v2/query", body).await?;
+        match v["data"].take() {
+            Value::Null => Err(format!("{name}: {}", v["errors"][0]["message"].as_str().unwrap_or("no answer")).into()),
+            d => Ok(d),
+        }
+    }
+
+    async fn post(&self, s: &Session, url: &str, body: Vec<u8>) -> Res<Value> {
+        let token = s.login5().auth_token().await?;
+        let q = http::Request::post(url)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header(http::header::ACCEPT, "application/json")
+            .header(http::header::CONTENT_LENGTH, body.len())
+            .header(http::header::AUTHORIZATION, format!("{} {}", token.token_type, token.access_token))
+            .header("client-token", s.spclient().client_token().await?);
+        Ok(serde_json::from_slice(&s.http_client().request_body(q.body(body.into())?).await?)?)
+    }
+
+    /// Songs that would fit into a playlist, leaving out the ones in `skip`.
+    pub(super) async fn suggest(&self, uri: &str, skip: &[String]) -> Res<Vec<Arc<Track>>> {
+        let s = self.session()?;
+        let skip: Vec<&str> = skip.iter().rev().take(300).filter_map(|u| u.strip_prefix("spotify:track:")).collect();
+        let body = serde_json::to_vec(&serde_json::json!({"playlistURI": uri, "trackSkipIDs": skip, "numResults": 20}))?;
+        let v = self.post(&s, &(s.spclient().base_url().await? + "/playlistextender/extendp/"), body).await?;
+        let uris: Vec<String> = list(&v["recommendedTracks"]).filter_map(|t| Some(format!("spotify:track:{}", t["id"].as_str()?))).collect();
+        self.tracks(&uris).await
+    }
+
+    /// A genre's page, or what's new from the artists one follows.
+    pub(super) async fn shelves(&self, uri: &str) -> Res<Page> {
+        if uri == NEW {
+            let v = self.ask("queryWhatsNewFeed", "d889c8c936ab192af8ced595427f5ba2acdf63478fdc0a181c8d477f8322630e", serde_json::json!({"offset": 0, "limit": 50, "onlyUnPlayedItems": false, "includedContentTypes": [], "includeEpisodeContentRatingsV2": false})).await?;
+            return Ok(Page::Shelves(Named { name: "New releases".into(), uri: uri.into() }, releases(&v, crate::app::unix_now())));
+        }
+        let v = self.ask("browsePage", "6725ed9af4252225fb94a93debf333e019889f1e2ee732642a3285d0f342ed2d", serde_json::json!({"uri": uri, "pagePagination": {"offset": 0, "limit": 20}, "sectionPagination": {"offset": 0, "limit": 20}, "browseEndUserIntegration": "INTEGRATION_WEB_PLAYER", "includeEpisodeContentRatingsV2": false})).await?;
+        let name = text(&v["browse"]["header"]["title"]["transformedLabel"]);
+        if name.is_empty() {
+            return Err("there's no such page".into());
+        }
+        Ok(Page::Shelves(Named { name, uri: uri.into() }, genre(&v)))
+    }
+
     pub(super) async fn home(&self) -> Res<Vec<Shelf>> {
         let h = home(&self.get("/homeview/v1/home?platform=desktop").await?);
         block_in_place(|| save("home.json", &h));
@@ -74,7 +268,41 @@ impl Back {
     }
 
     /// Songs through Spotify's search; artists and albums follow from them, playlists from the library and Home.
-    pub(super) async fn find(&self, q: &str) -> Res<Found> {
+    /// Two searches at once: a quick one that only knows songs is shown right away, then the full one fills in around them.
+    pub(super) async fn find(&self, q: &str) -> Res<()> {
+        let quick = async {
+            let f = self.find_songs(q).await;
+            if let Ok(f) = &f
+                && !f.tracks.is_empty()
+            {
+                self.say(Ev::Found(q.into(), f.clone()));
+            }
+            f
+        };
+        let f = match tokio::join!(quick, self.find_all(q)) {
+            (Ok(q), Ok(f)) => fill_in(q, f),
+            (_, Ok(f)) => f,
+            (Ok(f), Err(e)) => {
+                note(&format!("search: {e}"));
+                f
+            }
+            (Err(_), Err(e)) => return Err(e),
+        };
+        self.say(Ev::Found(q.into(), f));
+        Ok(())
+    }
+
+    async fn find_all(&self, q: &str) -> Res<Found> {
+        let about = serde_json::json!({"searchTerm": q, "offset": 0, "limit": 20, "numberOfTopResults": 5, "includeAudiobooks": false, "includeArtistHasConcertsField": false, "includePreReleases": false, "includeAuthors": false, "sectionFilters": ["GENERIC"], "isPrefix": null});
+        let v = self.ask("searchDesktop", "dd4baf2c2759133c5422531bda654eadd8363589991778e0496abb8b9d9a40bc", about).await?;
+        let v = &v["searchV2"];
+        let uris: Vec<String> = list(&v["tracksV2"]["items"]).filter_map(|t| t["item"]["data"]["uri"].as_str().map(str::to_owned)).collect();
+        let cards = |k: &str| list(&v[k]["items"]).filter_map(thing).collect::<Vec<_>>();
+        Ok(Found { tracks: self.tracks(&uris).await?, artists: cards("artists"), albums: cards("albumsV2"), playlists: cards("playlists"), people: cards("users") })
+    }
+
+    /// The quick search, which only knows songs.
+    async fn find_songs(&self, q: &str) -> Res<Found> {
         let s = self.session()?;
         let enc: String = q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else if b == b' ' { "+".into() } else { format!("%{b:02X}") }).collect();
         let c = s.spclient().get_context(&format!("spotify:search:{enc}")).await?;
@@ -109,22 +337,40 @@ impl Back {
             artists: ids.iter().filter_map(|u| faces.get(u).map(|a| artist_card(u.clone(), a))).collect(),
             albums,
             playlists,
+            people: vec![],
         })
     }
 
-    /// The Browse tiles, each with the cover of a song people find under that name. Looked up again once a week.
+    /// The Browse tiles. Looked up again once a week.
     pub(super) async fn browse(&self) -> Res<Vec<Tile>> {
         let file = dir().join("browse.json");
         let fresh = std::fs::metadata(&file).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 7 * 86_400));
-        if fresh && let Some(t) = block_in_place(|| load("browse.json")) {
+        if fresh && let Some(t) = block_in_place(|| load::<Vec<Tile>>("browse.json")).filter(|t| t.iter().any(|t| !t.uri.is_empty())) {
             return Ok(t);
+        }
+        match self.ask("browseAll", "dbd8b55e09a58afc52eab438bc228ba28fd72ac2f2148c6c26354980e4579001", serde_json::json!({"pagePagination": {"offset": 0, "limit": 10}, "sectionPagination": {"offset": 0, "limit": 99}, "browseEndUserIntegration": "INTEGRATION_WEB_PLAYER"})).await {
+            Ok(v) => {
+                let all = list(&v["browseStart"]["sections"]["items"]).flat_map(|s| list(&s["sectionItems"]["items"]));
+                let out: Vec<Tile> = all.filter_map(|i| {
+                    let c = &i["content"]["data"]["data"]["cardRepresentation"];
+                    let title = c["title"]["transformedLabel"].as_str()?.to_owned();
+                    // nothing on these can be opened here
+                    let uri = i["uri"].as_str().filter(|u| u.starts_with("spotify:page:") && !["Podcasts", "Audiobooks", "Live Events"].contains(&title.as_str()))?;
+                    Some((title, uri.to_owned(), short(c["artwork"]["sources"][0]["url"].as_str().unwrap_or_default())))
+                }).enumerate().map(|(i, (title, uri, cover))| Tile { title, uri, cover, color: GENRES[i % GENRES.len()].1 }).collect();
+                if !out.is_empty() {
+                    block_in_place(|| save("browse.json", &out));
+                    return Ok(out);
+                }
+            }
+            Err(e) => note(&format!("browse: {e}")),
         }
         let mut out: Vec<Tile> = vec![];
         for (name, color) in GENRES {
             // one after the other: nobody is waiting for these
-            let found = self.find(&name.to_lowercase()).await?;
+            let found = self.find_songs(&name.to_lowercase()).await?;
             let cover = found.tracks.iter().map(|t| &t.cover).find(|c| !c.is_empty() && !out.iter().any(|t| t.cover == **c)).cloned().unwrap_or_default();
-            out.push(Tile { title: name.into(), color, cover });
+            out.push(Tile { title: name.into(), color, cover, uri: String::new() });
         }
         block_in_place(|| save("browse.json", &out));
         Ok(out)
@@ -223,10 +469,24 @@ impl Back {
         self.change(&path, l.revision, vec![add(songs, false)]).await
     }
 
-    pub(super) async fn take_from(&self, uri: &str, song: &str) -> Res<()> {
+    pub(super) async fn take_from(&self, uri: &str, songs: &[(String, usize)]) -> Res<()> {
         let (path, l) = self.content(uri).await?;
-        let at = l.contents.items.iter().position(|i| i.uri() == song).ok_or("it's not in there any more")?;
-        self.change(&path, l.revision.clone(), vec![rem(at, song)]).await
+        let all: Vec<&str> = l.contents.items.iter().map(|i| i.uri()).collect();
+        let at = places(&all, songs);
+        if at.is_empty() {
+            return Err("it's not in there any more".into());
+        }
+        self.change(&path, l.revision.clone(), at.into_iter().map(|i| rem(i, all[i])).collect()).await
+    }
+
+    pub(super) async fn folder(&self, e: &FolderEdit) -> Res<()> {
+        let s = self.session()?;
+        let root = SelectedListContent::parse_from_bytes(&s.spclient().get_rootlist(0, Some(1000)).await?)?;
+        let ops = arrange(&root.contents.items.iter().map(|i| i.uri()).collect::<Vec<_>>(), e).ok_or("it's not in the library any more")?;
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.change(&format!("/playlist/v2/user/{}/rootlist/changes", s.username()), root.revision, ops).await
     }
 
     pub(super) async fn describe(&self, uri: &str, name: &str, desc: &str) -> Res<()> {
@@ -264,7 +524,7 @@ impl Back {
     /// Puts something into the library or takes it out. A playlist of one's own that's taken out is deleted, as in Spotify.
     pub(super) async fn keep(&self, uri: &str, on: bool) -> Res<()> {
         if !uri.contains(":playlist:") {
-            return self.mark(if uri.contains(":artist:") { "artist" } else { "collection" }, uri, on).await;
+            return self.mark(if uri.contains(":artist:") { "artist" } else { "collection" }, &[uri.to_owned()], on).await;
         }
         let s = self.session()?;
         let root = SelectedListContent::parse_from_bytes(&s.spclient().get_rootlist(0, Some(1000)).await?)?;
@@ -278,18 +538,22 @@ impl Back {
     }
 
     /// Adds to or removes from one of the account's saved sets.
-    pub(super) async fn mark(&self, set: &str, uri: &str, on: bool) -> Res<()> {
+    pub(super) async fn mark(&self, set: &str, uris: &[String], on: bool) -> Res<()> {
         let s = self.session()?;
-        let mut item = vec![];
-        wire::text(&mut item, 1, uri);
-        wire::int(&mut item, 2, crate::app::unix_now() as u64);
-        wire::int(&mut item, 3, !on as u64);
-        let mut body = vec![];
-        wire::text(&mut body, 1, &s.username());
-        wire::text(&mut body, 2, set);
-        wire::bytes(&mut body, 3, &item);
-        wire::text(&mut body, 4, &format!("{:016x}", crate::ui::id((uri, on, crate::app::unix_now()))));
-        s.spclient().request(&http::Method::POST, "/collection/v2/write", Some(collection_type()), Some(&body)).await?;
+        for some in uris.chunks(100) {
+            let mut body = vec![];
+            wire::text(&mut body, 1, &s.username());
+            wire::text(&mut body, 2, set);
+            for uri in some {
+                let mut item = vec![];
+                wire::text(&mut item, 1, uri);
+                wire::int(&mut item, 2, crate::app::unix_now() as u64);
+                wire::int(&mut item, 3, !on as u64);
+                wire::bytes(&mut body, 3, &item);
+            }
+            wire::text(&mut body, 4, &format!("{:016x}", crate::ui::id((some, on, crate::app::unix_now()))));
+            s.spclient().request(&http::Method::POST, "/collection/v2/write", Some(collection_type()), Some(&body)).await?;
+        }
         Ok(())
     }
 
@@ -400,6 +664,60 @@ fn read_friends(v: &Value) -> Vec<Friend> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn songs_on_the_screen_stay_when_the_rest_arrives() {
+        let f = |v: &[&str], n: usize| Found { tracks: v.iter().map(|u| Arc::new(Track { uri: u.to_string(), ..Default::default() })).collect(), people: vec![Card::default(); n], ..Default::default() };
+        let r = fill_in(f(&["a", "b"], 0), f(&["c", "b", "d"], 2));
+        assert_eq!((r.tracks.iter().map(|t| t.uri.as_str()).collect::<String>(), r.people.len()), ("abcd".into(), 2));
+    }
+
+    #[test]
+    fn things_and_releases_are_read() {
+        let album = |day: &str, n: &str| serde_json::json!({"content": {"data": {"uri": format!("spotify:album:{n}"), "name": n, "date": {"isoString": day}, "artists": {"items": [{"profile": {"name": "A"}}, {"profile": {"name": "B"}}]}, "coverArt": {"sources": [{"width": 640, "url": "https://i.scdn.co/image/big"}, {"width": 300, "url": "https://i.scdn.co/image/mid"}, {"width": 64, "url": "https://i.scdn.co/image/small"}]}}}});
+        let v = serde_json::json!({"whatsNewFeedItems": {"items": [album("2026-12-30T00:00:00Z", "x"), album("2026-10-01T00:00:00Z", "y")]}});
+        let r = releases(&v, 1_798_675_200); // 2026-12-31
+        assert_eq!(r.iter().map(|s| (s.title.as_str(), s.cards[0].title.as_str())).collect::<Vec<_>>(), [("This week", "x"), ("Earlier", "y")]);
+        assert_eq!((r[0].cards[0].sub.as_str(), r[0].cards[0].cover.contains("mid")), ("A, B", true));
+        let p = thing(&serde_json::json!({"data": {"uri": "spotify:playlist:p", "name": "P", "ownerV2": {"data": {"name": "O"}}, "images": {"items": [{"sources": [{"width": null, "url": "https://i.scdn.co/image/q"}]}]}}})).unwrap();
+        assert_eq!((p.sub.as_str(), p.round, p.cover.ends_with('q')), ("By O", false, true));
+        assert!(thing(&serde_json::json!({"data": {"uri": "spotify:episode:e", "name": "E"}})).is_none() && thing(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn folders_are_read_and_changed() {
+        let p = |n: &str| format!("spotify:playlist:{n}");
+        let list = [p("a"), folder_uri("1", "Zug & \u{dc}ben"), p("b"), folder_uri("2", "In"), p("c"), "spotify:end-group:2".into(), "spotify:end-group:1".into(), p("d")];
+        let now: Vec<&str> = list.iter().map(String::as_str).collect();
+        let (all, of) = folders(&now);
+        assert_eq!(all, [("folder:1".into(), "Zug & \u{dc}ben".into(), String::new(), 1), ("folder:2".into(), "In".into(), "folder:1".into(), 3)]);
+        assert_eq!((of.len(), of[p("b").as_str()].as_str(), of[p("c").as_str()].as_str()), (2, "folder:1", "folder:2"));
+        // does what the steps say
+        let run = |e: FolderEdit| {
+            let mut v = list.to_vec();
+            for o in arrange(&now, &e).unwrap() {
+                if let Some(a) = o.add.as_ref() {
+                    let at = if a.add_first() { 0 } else { a.from_index() as usize };
+                    v.splice(at..at, a.items.iter().map(|i| i.uri().to_owned()));
+                } else if let Some(r) = o.rem.as_ref() {
+                    assert_eq!(v.remove(r.from_index() as usize), r.items[0].uri());
+                } else if let Some(m) = o.mov.as_ref() {
+                    let (from, to) = (m.from_index() as usize, m.to_index() as usize);
+                    let x = v.remove(from);
+                    v.insert(if to > from { to - 1 } else { to }, x);
+                }
+            }
+            v.iter().map(|u| if let Some((f, n)) = folder_start(u) { format!("({}:{n}", &f[7..]) } else if u.contains("end-group") { ")".into() } else { u[17..].to_owned() }).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(run(FolderEdit::Put(p("d"), "folder:2".into())), "a (1:Zug & \u{dc}ben b (2:In d c ) )");
+        assert_eq!(run(FolderEdit::Put(p("a"), "folder:1".into())), "(1:Zug & \u{dc}ben a b (2:In c ) ) d");
+        assert_eq!(run(FolderEdit::Put(p("c"), String::new())), "a c (1:Zug & \u{dc}ben b (2:In ) ) d");
+        assert_eq!(run(FolderEdit::New("folder:9".into(), "x".into(), Some(p("d")))), "(9:x d ) a (1:Zug & \u{dc}ben b (2:In c ) )");
+        assert_eq!(run(FolderEdit::Rename("folder:2".into(), "Out".into())), "a (1:Zug & \u{dc}ben b (2:Out c ) ) d");
+        assert_eq!(run(FolderEdit::Drop("folder:1".into())), "a b (2:In c ) d");
+        assert!(arrange(&now, &FolderEdit::Put(p("d"), String::new())).is_none() && arrange(&now, &FolderEdit::Drop("folder:7".into())).is_none());
+        assert_eq!(places(&["x", "y", "x"], &[("x".into(), 1), ("y".into(), 0), ("z".into(), 0), ("x".into(), 5)]), [2, 1]);
+    }
 
     #[test]
     fn credits_and_friends_are_read() {

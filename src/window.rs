@@ -138,6 +138,11 @@ impl State {
                     Key::Down if i.ctrl => Act::Volume((app.set.volume - 0.1).max(0.0)),
                     Key::Char('S') => Act::Shuffle,
                     Key::Char('R') => Act::Repeat,
+                    Key::Char('A') => Act::SelectAll,
+                    Key::Esc if !app.sel.songs.is_empty() && app.menu.is_none() && app.sheet.is_none() => {
+                        app.sel = Default::default();
+                        continue;
+                    }
                     Key::Esc if app.full && app.menu.is_none() && app.sheet.is_none() => Act::Full,
                     _ => continue,
                 };
@@ -221,6 +226,17 @@ pub fn shot(args: &[String]) -> Result<()> {
                         st.app.acts.push(Act::Open(Sheet::Pick(600.0, 200.0, t)));
                     }
                     "new" => acts.push(Act::Open(Sheet::New(vec![]))),
+                    "folder" => {
+                        acts.push(u("playlist:demo0"));
+                        acts.push(Act::Fold("folder:1".into()));
+                    }
+                    "chosen" | "queue" => {
+                        acts.push(u("playlist:demo0"));
+                        let t = st.app.tracks_of("spotify:playlist:demo0").map_or(vec![], |t| t.0);
+                        if view == "queue" {
+                            st.app.acts.push(Act::Queue(t[3..6].to_vec()));
+                        }
+                    }
                     "jam" => acts.push(Act::Jam(opt("--start", "yes") == "yes")),
                     "banner" => acts.push(u("playlist:demo0")),
                     "custom" => st.app.lib_drag = Some("spotify:playlist:demo6".into()),
@@ -235,14 +251,20 @@ pub fn shot(args: &[String]) -> Result<()> {
                         (st.app.field.focus, st.app.drop_open) = (true, true);
                         st.app.typed();
                     }
-                    page if page.starts_with("spotify:") => acts.push(Act::Go(Route::Page(page.into()))),
+                    page if page.contains(':') => acts.push(Act::Go(Route::Page(page.into()))),
                     _ => {}
                 }
                 if !real && opt("--play", "yes") == "yes" {
                     acts_play(&mut st.app);
                 }
             }
-            25 if !real => st.app.acts.push(Act::Seek(74_000)),
+            25 if !real => {
+                st.app.acts.push(Act::Seek(74_000));
+                if view == "chosen" {
+                    st.app.act(Act::SelectAll, &mut st.ui);
+                    st.app.sel.songs = st.app.sel.songs[1..4].to_vec();
+                }
+            }
             45 => match opt("--menu", "").as_str() {
                 "yes" => st.ui.i.right = true,
                 "click" => (st.ui.i.pressed, st.ui.i.released) = (true, true),
@@ -577,6 +599,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let (x, y) = xy(lp);
             (s.ui.i.x, s.ui.i.y) = (x as f32 / s.ui.g.scale, y as f32 / s.ui.g.scale);
             s.ui.i.shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            s.ui.i.ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             s.ui.i.inside = true;
             s.due = s.due.max(1);
         };

@@ -43,14 +43,28 @@ pub enum Act {
     Shuffle,
     Repeat,
     Like(Arc<Track>),
-    Queue(Arc<Track>),
+    /// Puts all of these into Liked Songs or takes them out.
+    LikeAll(Vec<Arc<Track>>, bool),
+    Queue(Vec<Arc<Track>>),
+    SelectAll,
     /// Everything in a playlist or album.
     QueueAll(String),
     Unqueue(usize),
+    /// Plays this song of the hand-made queue and drops the ones before it.
+    PlayQueued(usize),
+    MoveQueue(usize, usize),
+    ClearQueue,
+    /// Loads a page again that couldn't be loaded.
+    Retry(String),
+    /// Shows other suggestions under a playlist.
+    Refresh(String),
     Pin(String, bool),
     Keep(String, bool),
     AddTo(String, Vec<Arc<Track>>),
-    TakeFrom(String, Arc<Track>),
+    TakeFrom(String, Vec<Arc<Track>>),
+    Folder(FolderEdit),
+    /// Unfolds or folds a folder.
+    Fold(String),
     Create(String, Vec<Arc<Track>>),
     Describe(String, String, String),
     Radio(String),
@@ -109,9 +123,59 @@ pub enum Sheet {
     /// Name a new playlist that starts with these songs.
     New(Vec<Arc<Track>>),
     Rename(String),
+    /// Name a new folder that starts with this playlist, or rename the folder with this address.
+    Folder(Option<String>),
+    RenameFolder(String),
     Delete(String, String),
     Credits(Arc<Track>),
     Jam,
+}
+
+/// How many suggestions a playlist shows at once.
+pub const IDEAS: usize = 10;
+
+/// The songs chosen on a page, to do something with all of them.
+#[derive(Default)]
+pub struct Sel {
+    /// The list they're in and the page it's on.
+    pub ctx: String,
+    pub here: usize,
+    pub songs: Vec<Arc<Track>>,
+    /// Where a range starts.
+    pub from: Option<Arc<Track>>,
+}
+
+impl Sel {
+    pub fn has(&self, ctx: &str, t: &Arc<Track>) -> bool {
+        self.ctx == ctx && self.songs.iter().any(|x| Arc::ptr_eq(x, t))
+    }
+
+    /// A click on a song: alone it replaces what was chosen, with Ctrl it adds or removes one, with Shift everything up to it.
+    pub fn click(&mut self, ctx: &str, here: usize, tracks: &[Arc<Track>], i: usize, ctrl: bool, shift: bool) {
+        if self.ctx != ctx || self.here != here {
+            *self = Sel { ctx: ctx.into(), here, ..Default::default() };
+        }
+        let t = &tracks[i];
+        let from = self.from.as_ref().and_then(|f| tracks.iter().position(|x| Arc::ptr_eq(x, f)));
+        if let (true, Some(f)) = (shift, from) {
+            self.songs = tracks[f.min(i)..=f.max(i)].to_vec();
+            return;
+        }
+        if !ctrl {
+            self.songs = vec![t.clone()];
+        } else if self.has(ctx, t) {
+            self.songs.retain(|x| !Arc::ptr_eq(x, t));
+        } else {
+            self.songs.push(t.clone());
+        }
+        self.from = Some(t.clone());
+    }
+
+    /// In the order they have on the page.
+    pub fn sorted(&self, tracks: &[Arc<Track>]) -> Vec<Arc<Track>> {
+        let on: HashSet<*const Track> = self.songs.iter().map(Arc::as_ptr).collect();
+        tracks.iter().filter(|t| on.contains(&Arc::as_ptr(t))).cloned().collect()
+    }
 }
 
 pub struct Player {
@@ -236,6 +300,13 @@ pub struct App {
     pub news: Option<(News, Step)>,
     /// The library entry being dragged.
     pub lib_drag: Option<String>,
+    pub sel: Sel,
+    /// Pages that couldn't be loaded.
+    pub failed: HashSet<String>,
+    /// Songs that fit a playlist, none while they're on their way.
+    pub ideas: HashMap<String, Vec<Arc<Track>>>,
+    /// Songs being dragged to a playlist.
+    pub song_drag: Vec<Arc<Track>>,
     /// Every song in the account's own playlists, put together when it's asked for.
     own: Option<HashSet<String>>,
     files: Files,
@@ -346,6 +417,10 @@ impl App {
             jam_seen: Instant::now(),
             news: None,
             lib_drag: None,
+            sel: Sel::default(),
+            failed: HashSet::new(),
+            ideas: HashMap::new(),
+            song_drag: vec![],
             own: None,
             files: Files::new(),
             home: if demo { vec![] } else { load("home.json").unwrap_or_default() },
@@ -361,7 +436,7 @@ impl App {
                 list: set.last.clone(),
                 order: vec![],
                 idx: 0,
-                queue: VecDeque::new(),
+                queue: set.queue.iter().cloned().collect(),
                 ctx: set.last_ctx.clone(),
                 loaded: false,
                 misses: 0,
@@ -535,7 +610,9 @@ impl App {
                 let uri = match &p {
                     Page::List(l) => l.uri.clone(),
                     Page::Artist(a) => a.uri.clone(),
+                    Page::Shelves(n, _) => n.uri.clone(),
                 };
+                self.failed.remove(&uri);
                 let play = self.play_soon.as_ref() == Some(&uri) && self.play_soon.take().is_some();
                 if let Page::List(l) = &p
                     && let Some(i) = self.lib.items.iter_mut().find(|i| i.uri == uri && i.cover.is_empty())
@@ -560,6 +637,11 @@ impl App {
                     self.acts.push(Act::PlayList(uri));
                 }
             }
+            Ev::NoPage(uri) => {
+                self.asked.remove(&uri);
+                self.failed.insert(uri);
+            }
+            Ev::Suggest(uri, t) => drop(self.ideas.insert(uri, t)),
             Ev::Found(q, f) => {
                 self.found.insert(q, f);
             }
@@ -698,6 +780,14 @@ impl App {
         }
     }
 
+    /// Songs that fit one's own playlist, once someone has scrolled down to them.
+    pub fn fetch_ideas(&mut self, l: &List) {
+        if self.signed_in && !self.ideas.contains_key(&l.uri) {
+            self.ideas.insert(l.uri.clone(), vec![]);
+            self.send(Cmd::Suggest(l.uri.clone(), l.tracks.iter().map(|t| t.uri.clone()).collect()));
+        }
+    }
+
     /// Who made a song, for the panel beside it. Asked for once, and nobody is bothered when it fails.
     pub fn fetch_credits(&mut self, uri: &str) {
         if self.signed_in && !is_local(uri) && self.credits_asked.insert(uri.to_owned()) {
@@ -805,6 +895,7 @@ impl App {
         match self.pages.get(uri)? {
             Page::List(l) => Some((sorted(&l.tracks, self.sort_of(uri)).into_iter().filter(|t| !is_gone(&t.uri)).collect(), Named { name: l.title.clone(), uri: uri.into() })),
             Page::Artist(a) => Some((a.top.clone(), Named { name: a.name.clone(), uri: uri.into() })),
+            Page::Shelves(..) => None,
         }
     }
 
@@ -904,6 +995,7 @@ impl App {
         self.set.last_at = self.p.order.get(self.p.idx).copied().unwrap_or(0);
         self.set.last_ms = self.p.pos();
         self.set.last_ctx = self.p.ctx.clone();
+        self.set.queue = self.p.queue.iter().cloned().collect();
     }
 
     /// Something in the settings changed: keep it.
@@ -935,7 +1027,7 @@ impl App {
         ui.scroll_to(id(("main", self.here)), 0.0);
     }
 
-    fn act(&mut self, a: Act, ui: &mut Ui) {
+    pub fn act(&mut self, a: Act, ui: &mut Ui) {
         self.menu = None;
         match a {
             Act::Go(r) => self.go(r, ui),
@@ -1010,25 +1102,18 @@ impl App {
             }
             Act::Like(t) => {
                 let on = !self.liked.contains(&t.uri);
-                if on {
-                    self.liked.insert(t.uri.clone());
-                } else {
-                    self.liked.remove(&t.uri);
+                self.like(&[t], on);
+            }
+            Act::LikeAll(t, on) => self.like(&t, on),
+            Act::SelectAll => {
+                if let Route::Page(uri) = self.route().clone()
+                    && let Some(Page::List(l)) = self.pages.get(&uri).cloned()
+                {
+                    self.sel = Sel { ctx: uri, here: self.here, songs: self.shown(&l).to_vec(), from: None };
                 }
-                if let Some(Page::List(l)) = self.pages.get_mut(LIKED) {
-                    l.tracks.retain(|x| x.uri != t.uri);
-                    if on {
-                        let mut t = (*t).clone();
-                        t.added = unix_now();
-                        l.tracks.insert(0, Arc::new(t));
-                    }
-                    l.total = l.tracks.len();
-                }
-                self.send(Cmd::Like(t.uri.clone(), on));
-                self.say(if on { "Added to Liked Songs" } else { "Removed from Liked Songs" });
             }
             Act::Queue(t) => {
-                self.p.queue.push_back(t);
+                self.p.queue.extend(t);
                 self.say("Added to queue");
             }
             Act::QueueAll(uri) => match self.tracks_of(&uri) {
@@ -1071,14 +1156,57 @@ impl App {
             }
             Act::TakeFrom(uri, t) => {
                 (self.own, self.shown) = (None, None);
-                if let Some(Page::List(l)) = self.pages.get_mut(&uri)
-                    && let Some(i) = l.tracks.iter().position(|x| x.uri == t.uri)
-                {
-                    l.tracks.remove(i);
+                let mut which: Vec<(String, usize)> = t.iter().map(|t| (t.uri.clone(), 0)).collect();
+                if let Some(Page::List(l)) = self.pages.get_mut(&uri) {
+                    // a song can be in there more than once: the chosen copy goes
+                    let at: Vec<usize> = t.iter().filter_map(|t| l.tracks.iter().position(|x| Arc::ptr_eq(x, t)).or_else(|| l.tracks.iter().position(|x| x.uri == t.uri))).collect();
+                    if at.len() == t.len() {
+                        which = at.iter().map(|&i| (l.tracks[i].uri.clone(), l.tracks[..i].iter().filter(|x| x.uri == l.tracks[i].uri).count())).collect();
+                    }
+                    let mut i = 0;
+                    l.tracks.retain(|_| (!at.contains(&i), i += 1).0);
                     l.total = l.tracks.len();
                 }
+                self.sel = Sel::default();
                 self.say("Removed from the playlist");
-                self.send(Cmd::TakeFrom(uri, t.uri.clone()));
+                self.send(Cmd::TakeFrom(uri, which));
+            }
+            Act::Fold(uri) => {
+                if self.set.open.contains(&uri) { self.set.open.retain(|u| *u != uri) } else { self.set.open.push(uri) }
+                self.dirty_set = true;
+            }
+            Act::Folder(e) => {
+                // shown at once; the account's own list follows
+                self.sheet = None;
+                let items = &mut self.lib.items;
+                match &e {
+                    FolderEdit::New(f, name, first) => {
+                        items.push(LibItem { uri: f.clone(), title: name.clone(), kind: Kind::Folder, owner: if first.is_some() { "1 playlist" } else { "0 playlists" }.into(), added: unix_now(), ..Default::default() });
+                        for i in items.iter_mut().filter(|i| Some(&i.uri) == first.as_ref()) {
+                            i.within = f.clone();
+                        }
+                        self.set.open.push(f.clone());
+                        self.dirty_set = true;
+                    }
+                    FolderEdit::Put(uri, f) => {
+                        for i in items.iter_mut().filter(|i| i.uri == *uri) {
+                            i.within = f.clone();
+                        }
+                    }
+                    FolderEdit::Rename(f, name) => {
+                        for i in items.iter_mut().filter(|i| i.uri == *f) {
+                            i.title = name.clone();
+                        }
+                    }
+                    FolderEdit::Drop(f) => {
+                        let up = items.iter().find(|i| i.uri == *f).map_or(String::new(), |i| i.within.clone());
+                        items.retain(|i| i.uri != *f);
+                        for i in items.iter_mut().filter(|i| i.within == *f) {
+                            i.within = up.clone();
+                        }
+                    }
+                }
+                self.send(Cmd::Folder(e));
             }
             Act::Create(name, t) => {
                 self.sheet = None;
@@ -1118,11 +1246,16 @@ impl App {
                             self.box_a.set(&i.title);
                         }
                     }
+                    Sheet::RenameFolder(f) => {
+                        if let Some(i) = self.lib.items.iter().find(|i| i.uri == *f) {
+                            self.box_a.set(&i.title);
+                        }
+                    }
                     Sheet::Credits(t) => self.send(Cmd::Credits(t.uri.clone(), false)),
                     _ => {}
                 }
                 self.unfocus();
-                self.box_a.focus = matches!(sheet, Sheet::Pick(..) | Sheet::New(_) | Sheet::Rename(_));
+                self.box_a.focus = matches!(sheet, Sheet::Pick(..) | Sheet::New(_) | Sheet::Rename(_) | Sheet::Folder(_) | Sheet::RenameFolder(_));
                 (self.sheet, self.sheet_new) = (Some(sheet), true);
             }
             Act::Close => self.sheet = None,
@@ -1192,6 +1325,32 @@ impl App {
             }
             Act::Line => {}
             Act::Unqueue(i) => drop(self.p.queue.remove(i)),
+            Act::PlayQueued(i) => {
+                self.p.queue.drain(..i.min(self.p.queue.len()));
+                self.next(false);
+            }
+            Act::MoveQueue(from, to) => {
+                if let Some(t) = self.p.queue.remove(from) {
+                    self.p.queue.insert((if to > from { to - 1 } else { to }).min(self.p.queue.len()), t);
+                }
+            }
+            Act::ClearQueue => {
+                self.p.queue.clear();
+                self.say("Queue cleared");
+            }
+            Act::Retry(uri) => {
+                self.failed.remove(&uri);
+                self.fetch(&uri);
+            }
+            Act::Refresh(uri) => {
+                let left = self.ideas.get_mut(&uri).map_or(0, |v| {
+                    v.drain(..v.len().min(IDEAS));
+                    v.len()
+                });
+                if left < IDEAS {
+                    self.ideas.remove(&uri);
+                }
+            }
             Act::JumpQueue(i) => {
                 self.p.idx = i.min(self.p.order.len().saturating_sub(1));
                 let t = self.p.list[self.p.order[self.p.idx]].clone();
@@ -1243,6 +1402,22 @@ impl App {
         }
     }
 
+    fn like(&mut self, songs: &[Arc<Track>], on: bool) {
+        let uris: Vec<String> = songs.iter().map(|t| t.uri.clone()).collect();
+        if let Some(Page::List(l)) = self.pages.get_mut(LIKED) {
+            l.tracks.retain(|x| !uris.contains(&x.uri));
+            if on {
+                l.tracks.splice(..0, songs.iter().map(|t| Arc::new(Track { added: unix_now(), ..(**t).clone() })));
+            }
+            l.total = l.tracks.len();
+        }
+        for u in &uris {
+            if on { self.liked.insert(u.clone()) } else { self.liked.remove(u) };
+        }
+        self.send(Cmd::Like(uris, on));
+        self.say(if on { "Added to Liked Songs" } else { "Removed from Liked Songs" });
+    }
+
     /// No box has the keyboard.
     pub fn unfocus(&mut self) {
         for f in [&mut self.field, &mut self.lib_find, &mut self.list_find, &mut self.key, &mut self.box_a, &mut self.box_b] {
@@ -1256,6 +1431,7 @@ impl App {
         Some(match self.pages.get(uri)? {
             Page::List(l) => LibItem { uri: uri.into(), title: l.title.clone(), kind: l.kind, owner: l.owner.name.clone(), cover: l.cover.clone(), added: unix_now(), ..Default::default() },
             Page::Artist(a) => LibItem { uri: uri.into(), title: a.name.clone(), kind: Kind::Artist, cover: a.cover.clone(), added: unix_now(), ..Default::default() },
+            Page::Shelves(..) => return None,
         })
     }
 
@@ -1315,6 +1491,23 @@ mod tests {
         assert_ne!(p.order, (0..50).collect::<Vec<_>>());
         p.arrange(7, false, 1);
         assert_eq!((p.idx, p.upcoming(2)[0].1.uri.as_str()), (7, "8"));
+    }
+
+    #[test]
+    fn songs_are_chosen_like_files() {
+        let t: Vec<_> = (0..6).map(|_| Arc::new(Track::default())).collect();
+        let mut s = Sel::default();
+        let on = |s: &Sel| (0..6).filter(|i| s.has("l", &t[*i])).collect::<Vec<_>>();
+        s.click("l", 0, &t, 1, false, false);
+        s.click("l", 0, &t, 4, false, true);
+        assert_eq!(on(&s), [1, 2, 3, 4]);
+        s.click("l", 0, &t, 2, true, false);
+        s.click("l", 0, &t, 5, true, false);
+        assert_eq!(on(&s), [1, 3, 4, 5]);
+        s.click("l", 0, &t, 0, true, false);
+        assert!(s.sorted(&t).iter().zip([0, 1, 3, 4, 5]).all(|(a, b)| Arc::ptr_eq(a, &t[b])));
+        s.click("other", 0, &t, 3, true, false);
+        assert_eq!((on(&s).len(), s.songs.len()), (0, 1));
     }
 
     #[test]
