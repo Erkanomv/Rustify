@@ -313,6 +313,8 @@ pub struct App {
     pub seen: u64,
     /// The panel on the right, also while it closes.
     pub right_was: u8,
+    /// Where the library ends and the right panel starts.
+    pub panels: (f32, f32),
     pub account: Option<Account>,
     /// Closing really closes, even when the window otherwise only hides.
     pub quitting: bool,
@@ -435,6 +437,7 @@ impl App {
             blend: false,
             seen: 0,
             right_was: 1,
+            panels: (0.0, 0.0),
             account: None,
             quitting: false,
             ideas: HashMap::new(),

@@ -1038,6 +1038,33 @@ mod tests {
     }
 
     #[test]
+    fn hovering_never_moves_the_panels() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let mut st = state(Gfx::new().unwrap(), true, || {});
+        st.ui.g.attach_offscreen(1370, 835).unwrap();
+        for (lib, right) in [(true, 1), (false, 1), (false, 0), (true, 0)] {
+            (st.app.set.lib_open, st.app.set.right) = (lib, right);
+            // until they have slid into place
+            let (mut still, mut same) = ((0.0, 0.0), 0);
+            while same < 30 {
+                std::thread::sleep(Duration::from_millis(2));
+                st.frame().unwrap();
+                same = if st.app.panels == still { same + 1 } else { 0 };
+                still = st.app.panels;
+            }
+            st.ui.i.inside = true;
+            for n in 0..1300 {
+                (st.ui.i.x, st.ui.i.y) = ((n % 50) as f32 * 26.0 + 8.0, (n / 50) as f32 * 31.0 + 8.0);
+                st.frame().unwrap();
+                assert_eq!(st.app.panels, still, "library open {lib}, right {right}, mouse at {},{}", st.ui.i.x, st.ui.i.y);
+            }
+            st.ui.i.inside = false;
+        }
+    }
+
+    #[test]
     fn random_use() {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);

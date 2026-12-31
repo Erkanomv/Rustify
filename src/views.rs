@@ -59,6 +59,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> Vec<Rect> {
     let right_x = body.right() + GAP - if right_w > 0.0 { (right_w + GAP) * slide } else { 0.0 };
     let main = rect(lib.right() + GAP, body.y, right_x - GAP - lib.right() - GAP, body.h);
 
+    app.panels = (lib.right(), right_x);
     if lib.w < lib_w {
         // sliding: the open panel keeps its layout and is uncovered bit by bit
         ui.push(lib);
