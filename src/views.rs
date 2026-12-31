@@ -2369,11 +2369,18 @@ fn stats(app: &mut App, ui: &mut Ui, r: Rect, week: Option<i32>) {
     ui.g.text("Listening stats", 32.0, W::Black, x, y + 20.0, w, WHITE);
     y += 72.0;
     ui.g.text(if monday == this { "This week" } else { "Week in review" }, 24.0, W::Bold, x, y, w, WHITE);
-    ui.g.text(&crate::stats::week_name(monday), 14.0, W::Regular, x, y + 26.0, w, SUB);
+    let nw = ui.g.text(&crate::stats::week_name(monday), 14.0, W::Regular, x, y + 26.0, w, SUB);
+    if app.live && monday == this {
+        ui.g.circle(x + nw + 18.0, y + 26.0, 4.0, RUST);
+        ui.g.text("Live from all your devices", 14.0, W::Regular, x + nw + 30.0, y + 26.0, w, SUB);
+    }
     y += 52.0;
 
     let (songs, artists) = (wk.top(), wk.artists());
     // three cards, or how to fill them
+    if !app.live && monday == this {
+        y += go_live(app, ui, x, y, w) + 16.0;
+    }
     if app.stats.real == 0 {
         y += real_numbers(app, ui, x, y, w) + 32.0;
     }
@@ -2502,8 +2509,16 @@ fn stats(app: &mut App, ui: &mut Ui, r: Rect, week: Option<i32>) {
             app.acts.push(Act::History);
         }
         y += 32.0;
-        format!("Spotify's own log of every device until {to}. After that, what you play in Rustify on this PC, until you read a newer file.")
+        format!("Spotify's own log of every device until {to}. After that, {}", if app.live { "Spotify's list of recent plays, with the minutes worked out from the songs' length." } else { "what you play in Rustify on this PC, until you read a newer file." })
+    } else if app.live {
+        "Which songs you played, on every device, comes from Spotify once a minute while Rustify is open. It doesn't say for how long, so those minutes are worked out from the songs' length and can differ a little from your phone. After more than 50 songs with Rustify closed, the oldest are missed.".into()
     } else if app.stats.weeks.is_empty() { "Rustify starts counting with the next song you play.".into() } else { format!("Counted by Rustify on this PC since {}. Your phone also counts what you play elsewhere.", crate::stats::day_name(app.stats.since)) };
+    if app.live {
+        if ui.link(id("not live"), "Disconnect your other devices", 14.0, W::Bold, x, y + 8.0, 300.0, SUB).0.click {
+            app.acts.push(Act::Live(None));
+        }
+        y += 32.0;
+    }
     let t = ui.g.block(&since, 13.0, W::Regular, w, 0);
     ui.g.draw_block(&t, x, y + 8.0, Color(0x7c7c7c, 1.0));
     y += t.h + 48.0;
@@ -2511,6 +2526,42 @@ fn stats(app: &mut App, ui: &mut Ui, r: Rect, week: Option<i32>) {
     ui.more |= (tall - app.stats_h).abs() > 0.5;
     app.stats_h = tall;
     ui.scrollbar(key, r, tall);
+}
+
+/// How to let Spotify report plays from every device. Returns the height.
+fn go_live(app: &mut App, ui: &mut Ui, x: f32, y: f32, w: f32) -> f32 {
+    use crate::backend::BACK;
+    let iw = w - 48.0;
+    let t = ui.g.block("Your phone's plays then show up here about a minute after each song. Spotify asks for a free Client ID of your own for this. You set it up once.", 14.0, W::Regular, iw, 0);
+    let b = rect(x, y, w, 64.0 + t.h + 232.0);
+    ui.g.round(b, 8.0, RAISED);
+    ui.g.text("Count every device, live", 20.0, W::Bold, x + 24.0, y + 34.0, iw, WHITE);
+    ui.g.draw_block(&t, x + 24.0, y + 56.0, SUB);
+    let mut cy = y + 56.0 + t.h + 40.0;
+    let line = |ui: &mut Ui, n: &str, text: &str, cy: f32| {
+        ui.g.circle(x + 36.0, cy, 12.0, HILITE);
+        ui.g.text_mid(n, 12.0, W::Bold, x + 36.0, cy, WHITE);
+        ui.g.text(text, 14.0, W::Regular, x + 60.0, cy, iw - 190.0, WHITE);
+    };
+    line(ui, "1", "Create an app there and tick Web API", cy);
+    if ui.chip(id("new client"), "Open the page", b.right() - 24.0 - 130.0, cy, true, None, true).0.click {
+        app.acts.push(Act::Web("https://developer.spotify.com/dashboard/create"));
+    }
+    cy += 52.0;
+    line(ui, "2", &format!("Redirect URI: {BACK}"), cy);
+    if ui.chip(id("copy back"), "Copy it", b.right() - 24.0 - 130.0, cy, false, None, true).0.click {
+        app.acts.push(Act::Copy(BACK.into()));
+    }
+    cy += 52.0;
+    line(ui, "3", "Paste the app's Client ID here, not the secret", cy);
+    cy += 42.0;
+    text_box(ui, &mut app.client, id("client id"), rect(x + 60.0, cy - 20.0, iw - 36.0 - 142.0, 40.0), "Client ID");
+    let name = app.client.text.trim().to_owned();
+    let ok = name.len() == 32 && name.bytes().all(|c| c.is_ascii_hexdigit());
+    if ui.chip(id("go live"), "Connect", b.right() - 24.0 - 130.0, cy, ok, None, true).0.click && ok {
+        app.acts.push(Act::Live(Some(name)));
+    }
+    b.h
 }
 
 /// Tells how to get the plays Spotify has written down itself. Returns the height.

@@ -1,5 +1,5 @@
-//! What was listened to, week by week: from the log Spotify hands out on request, and counted here on the PC after it ends.
-//! The page in Spotify's phone app is made from that same log, but Spotify gives the page itself to nobody else.
+//! What was listened to, week by week: from the log Spotify hands out on request, from its list of recent plays on every
+//! device, and counted here on the PC. The finished page of the phone app is something Spotify gives to nobody else.
 use crate::app::Player;
 use crate::model::*;
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,10 @@ pub struct Stats {
     pub real: i64,
     /// What was counted here lately: when it ended, the song, how long, and whether it counts as a play.
     log: Vec<(i64, String, u64, bool)>,
+    /// The same for plays on other devices: when, the song, how long.
+    away: Vec<(i64, String, u64)>,
+    /// The newest play in Spotify's list that was looked at.
+    seen: i64,
     #[serde(skip)]
     now: Option<Now>,
 }
@@ -120,18 +124,19 @@ impl Stats {
 
     fn hear(&mut self, t: &Arc<Track>, ms: u64, counts: bool, day: i32) {
         let monday = monday(day);
-        if self.weeks.is_empty() {
+        if self.weeks.is_empty() || day < self.since {
             self.since = day;
         }
-        if self.weeks.last().is_none_or(|w| w.monday < monday) {
+        // plays from other devices can arrive late, so it isn't always the newest week
+        if let Err(i) = self.weeks.binary_search_by_key(&monday, |w| w.monday) {
             for w in self.weeks.iter_mut().filter(|w| w.songs.len() > KEEP && w.monday < monday - RECENT - 7) {
                 w.trim();
             }
-            self.weeks.push(Week { monday, ..Default::default() });
+            self.weeks.insert(i, Week { monday, ..Default::default() });
             let extra = self.weeks.len().saturating_sub(WEEKS);
             self.weeks.drain(..extra);
         }
-        let Some(w) = self.weeks.last_mut() else { return };
+        let Some(w) = self.weeks.iter_mut().find(|w| w.monday == monday) else { return };
         w.days[(day - w.monday).clamp(0, 6) as usize] += ms;
         let i = w.songs.iter().position(|s| s.track.uri == t.uri).unwrap_or_else(|| {
             w.songs.push(Heard { track: t.clone(), plays: 0, ms: 0 });
@@ -145,16 +150,52 @@ impl Stats {
         }
     }
 
+    /// Adds what Spotify lists as recently played, on any device. What Rustify played is in that list too, but already counted.
+    /// Returns whether anything was new.
+    pub fn outside(&mut self, mut plays: Vec<(i64, Arc<Track>)>, day: impl Fn(i64) -> i32) -> bool {
+        plays.sort_by_key(|p| p.0);
+        let (from, mut before) = (self.real.max(self.seen), self.seen);
+        self.away.retain(|a| a.0 > crate::app::unix_now() - RECENT as i64 * 86_400);
+        for (at, t) in plays {
+            // the list doesn't say for how long: the whole song, unless the one before it was too close for that
+            let gap = if before > 0 { (at - before).max(0) as u64 * 1000 } else { u64::MAX };
+            let ms = gap.max(COUNTS).min(t.ms as u64);
+            before = at;
+            if at <= from {
+                continue;
+            }
+            self.seen = at;
+            // shortcut: goes by the time only, so a song paused here for minutes can count twice; compare devices if Spotify ever lists them
+            let near = t.ms as i64 / 1000 + 60;
+            let same = |uri: &str| {
+                let twin = |s: &Heard| s.track.uri == uri && s.track.title == t.title && s.track.artists.first().map(|a| &a.name) == t.artists.first().map(|a| &a.name);
+                uri == t.uri || self.weeks.iter().flat_map(|w| &w.songs).any(twin)
+            };
+            if self.log.iter().any(|l| (l.0 - at).abs() <= near && same(&l.1)) {
+                continue;
+            }
+            self.away.push((at, t.uri.clone(), ms));
+            self.hear(&t, ms, true, day(at));
+        }
+        self.seen > from
+    }
+
     /// Spotify's own log takes the place of everything counted here up to its end. What came after it stays.
     pub fn take_over(&mut self, spotify: Stats) {
-        let (now, real) = (self.now.take(), spotify.real);
-        let old = std::mem::replace(self, Stats { now, ..spotify });
+        let (now, seen, real) = (self.now.take(), self.seen, spotify.real);
+        let old = std::mem::replace(self, Stats { now, seen, ..spotify });
         let songs: HashMap<&str, &Arc<Track>> = old.weeks.iter().flat_map(|w| &w.songs).map(|s| (s.track.uri.as_str(), &s.track)).collect();
         for l in old.log.into_iter().filter(|l| l.0 > real) {
             if let Some(t) = songs.get(l.1.as_str()) {
                 self.hear(t, l.2, l.3, local_day(l.0));
             }
             self.log.push(l);
+        }
+        for a in old.away.into_iter().filter(|a| a.0 > real) {
+            if let Some(t) = songs.get(a.1.as_str()) {
+                self.hear(t, a.2, true, local_day(a.0));
+            }
+            self.away.push(a);
         }
     }
 
@@ -222,7 +263,7 @@ fn days(y: i32, m: i32, d: i32) -> i32 {
 }
 
 /// Seconds since 1970 of a time like "2026-12-31T07:15:06Z".
-fn moment(s: &str) -> Option<i64> {
+pub fn moment(s: &str) -> Option<i64> {
     let n = |a: usize, b: usize| s.get(a..b)?.parse::<i32>().ok();
     let (m, d) = (n(5, 7).filter(|m| (1..=12).contains(m))?, n(8, 10)?);
     let y = n(0, 4).filter(|y| (1970..3000).contains(y))?;
@@ -345,6 +386,31 @@ mod tests {
         // the next week starts fresh
         s.hear(&c, 1000, false, day + 7);
         assert_eq!((s.weeks.len(), s.weeks[0].songs.len(), s.weeks[0].count, s.weeks[1].ms(), s.since), (2, 3, 2, 1000, day));
+    }
+
+    #[test]
+    fn plays_from_other_devices_count_once() {
+        let t = |uri: &str| Arc::new(Track { uri: uri.into(), title: uri.into(), ms: 200_000, ..Default::default() });
+        let day = |at: i64| at.div_euclid(86_400) as i32;
+        let now = crate::app::unix_now();
+        let mut s = Stats::default();
+        // "here" was played in Rustify
+        s.hear(&t("here"), 180_000, true, day(now));
+        s.log.push((now, "here".into(), 180_000, true));
+        let list = vec![(now - 5, t("here")), (now - 1000, t("phone")), (now - 900, t("skipped")), (now - 8 * 86_400, t("old"))];
+        assert!(s.outside(list.clone(), day));
+        let sum = |s: &Stats| (s.weeks.iter().map(Week::ms).sum::<u64>(), s.weeks.iter().map(|w| w.count).sum::<usize>());
+        assert_eq!(sum(&s), (180_000 + 200_000 + 100_000 + 200_000, 4));
+        assert!(s.weeks.windows(2).all(|w| w[0].monday < w[1].monday) && s.weeks.len() >= 2);
+        // the same list again, and a newer play
+        assert!(!s.outside(list.clone(), day));
+        assert!(s.outside([list, vec![(now + 400, t("phone"))]].concat(), day));
+        assert_eq!(sum(&s), (880_000, 4 + (monday(day(now - 1000)) != monday(day(now + 400))) as usize));
+        // a real log that ends in between keeps only what came later
+        let mut log = Stats { real: now - 950, ..Default::default() };
+        log.hear(&t("phone"), 1000, true, day(now - 950));
+        s.take_over(log);
+        assert_eq!((s.weeks.iter().map(Week::ms).sum::<u64>(), s.away.len(), s.seen), (1000 + 180_000 + 100_000 + 200_000, 2, now + 400));
     }
 
     #[test]

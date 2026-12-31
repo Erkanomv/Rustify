@@ -115,6 +115,8 @@ impl State {
             if i.keys.contains(&Key::Enter) && !app.key.text.is_empty() {
                 app.acts.push(Act::SetUp);
             }
+        } else if app.client.focus {
+            app.client.edit(i, paste, copy);
         } else if app.lib_find.focus {
             app.lib_find.edit(i, paste, copy);
             if i.keys.contains(&Key::Esc) {

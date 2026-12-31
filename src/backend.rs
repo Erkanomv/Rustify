@@ -90,6 +90,8 @@ pub enum Cmd {
     PickFolder,
     /// Asks for the listening history Spotify sent and reads it.
     History,
+    /// Follow the plays on every device with this Client ID, or stop doing so.
+    Live(Option<String>),
     Scan(Vec<String>),
     Startup(bool),
     ClearCache,
@@ -141,6 +143,24 @@ pub enum Ev {
     More(String, Vec<Arc<Track>>),
     Say(String),
     History(Box<crate::stats::Stats>),
+    /// Whether plays from every device come in.
+    Live(bool),
+    /// New ones: when, and the song.
+    Plays(Vec<(i64, Arc<Track>)>),
+}
+
+/// Where the browser returns to after Spotify's login page.
+pub const BACK: &str = "http://127.0.0.1:8898/login";
+const PLAYS: &str = "user-read-recently-played";
+
+/// What asking for recent plays brought.
+enum Recent {
+    /// The plays, and where to go on next time.
+    New(Vec<(i64, Arc<Track>)>, String),
+    Nothing,
+    /// Too many questions: come back in so many seconds.
+    Wait(u64),
+    Expired,
 }
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -156,6 +176,8 @@ struct Back {
     pages: Semaphore,
     pics: Semaphore,
     login_no: Mutex<u32>,
+    /// The connection to the recent plays changed.
+    live: tokio::sync::Notify,
     /// The Jam's token and the link made for it.
     jam_link: Mutex<Option<(String, String)>>,
 }
@@ -204,9 +226,11 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
         pages: Semaphore::new(6),
         pics: Semaphore::new(12),
         login_no: Mutex::new(0),
+        live: Default::default(),
         jam_link: Mutex::new(None),
     });
     rt.spawn(b.clone().stay_connected());
+    rt.spawn(b.clone().watch_plays());
     rt.spawn_blocking(trim_pictures);
     rt.spawn({
         let b = b.clone();
@@ -266,6 +290,12 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
                     None => b.say(Ev::Say("There's no extended streaming history in that file".into())),
                 }
             })),
+            Cmd::Live(Some(id)) => drop(rt.spawn(b.go_live(id))),
+            Cmd::Live(None) => {
+                let _ = std::fs::remove_file(dir().join("plays.bin"));
+                b.live.notify_one();
+                b.say(Ev::Live(false));
+            }
             Cmd::Scan(folders) => drop(rt.spawn_blocking(move || {
                 let tracks: Vec<Arc<Track>> = sound::scan(&folders).into_iter().map(Arc::new).collect();
                 b.say(Ev::Page(Page::List(List { uri: LOCAL.into(), label: "On this PC".into(), title: "Local files".into(), total: tracks.len(), tracks, ..Default::default() })));
@@ -501,7 +531,105 @@ impl Back {
 
     /// Opens Spotify's own login page in the browser; only a token comes back, never the password.
     async fn login(self: Arc<Self>) {
-        const BACK: &str = "http://127.0.0.1:8898/login";
+        let scopes = vec!["streaming", "user-read-private", "user-library-read", "user-library-modify", "playlist-read-private", "playlist-read-collaborative", "user-follow-read"];
+        match self.ask(SessionConfig::default().client_id, scopes).await {
+            Some(Ok(t)) => {
+                if let Err(e) = self.connect(Credentials::with_access_token(t.access_token)).await {
+                    self.trouble("Logging in", e);
+                    self.say(Ev::NeedLogin);
+                }
+            }
+            Some(Err(e)) => {
+                note(&format!("login: {e}"));
+                self.say(Ev::Say("Logging in didn't work, please try again".into()));
+                self.say(Ev::NeedLogin);
+            }
+            None => {}
+        }
+    }
+
+    /// The user's own Client ID, which Spotify wants for its list of recent plays.
+    async fn go_live(self: Arc<Self>, id: String) {
+        match self.ask(id.clone(), vec![PLAYS]).await {
+            Some(Ok(t)) => {
+                save_live(&(id, t.refresh_token));
+                self.live.notify_one();
+                self.say(Ev::Live(true));
+                self.say(Ev::Say("Plays from all your devices count here now".into()));
+            }
+            Some(Err(e)) => {
+                note(&format!("recent plays: {e}"));
+                self.say(Ev::Say("Connecting didn't work. Check the Client ID and the address, then try again.".into()));
+            }
+            None => {}
+        }
+    }
+
+    /// Looks once a minute for what was played on any device. The list only holds 50 songs, so it can't wait for the page to be open.
+    async fn watch_plays(self: Arc<Self>) {
+        self.say(Ev::Live(block_in_place(load_live).is_some()));
+        let (mut token, mut after, mut wait) = (None::<(String, std::time::Instant)>, String::new(), 5);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                _ = self.live.notified() => (token, after) = (None, String::new()),
+            }
+            wait = 60;
+            if token.as_ref().is_none_or(|t| t.1 <= std::time::Instant::now()) {
+                token = None;
+                let Some((id, refresh)) = block_in_place(load_live) else { continue };
+                let Ok(o) = librespot_oauth::OAuthClientBuilder::new(&id, BACK, vec![PLAYS]).build() else { continue };
+                match o.refresh_token_async(&refresh).await {
+                    Ok(t) => {
+                        if !t.refresh_token.is_empty() && block_in_place(load_live).is_some_and(|l| l.0 == id) {
+                            save_live(&(id, t.refresh_token));
+                        }
+                        token = Some((t.access_token, t.expires_at - Duration::from_secs(120)));
+                    }
+                    Err(e) => {
+                        note(&format!("recent plays: {e}"));
+                        if e.to_string().contains("invalid_grant") {
+                            let _ = std::fs::remove_file(dir().join("plays.bin"));
+                            self.say(Ev::Live(false));
+                            self.say(Ev::Say("Spotify ended the connection to your plays. Connect it again in Listening stats.".into()));
+                        }
+                        continue;
+                    }
+                }
+            }
+            let Some((t, _)) = &token else { continue };
+            match self.recent(t, &after).await {
+                Ok(Recent::New(plays, next)) => {
+                    after = next;
+                    self.say(Ev::Plays(plays));
+                }
+                Ok(Recent::Nothing) => {}
+                Ok(Recent::Wait(s)) => wait = s.max(60),
+                Ok(Recent::Expired) => token = None,
+                Err(e) => note(&format!("recent plays: {e}")),
+            }
+        }
+    }
+
+    async fn recent(&self, token: &str, after: &str) -> Res<Recent> {
+        let mut url = "https://api.spotify.com/v1/me/player/recently-played?limit=50".to_owned();
+        if !after.is_empty() {
+            url += &format!("&after={after}");
+        }
+        let r = self.http.get(url).bearer_auth(token).send().await?;
+        match r.status().as_u16() {
+            401 => return Ok(Recent::Expired),
+            429 => return Ok(Recent::Wait(r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(300))),
+            _ => {}
+        }
+        let (plays, next) = read_recent(&serde_json::from_slice(&r.error_for_status()?.bytes().await?)?);
+        let Some(next) = next else { return Ok(Recent::Nothing) };
+        let known: HashMap<String, Arc<Track>> = self.tracks(&plays.iter().map(|p| p.1.clone()).collect::<Vec<_>>()).await?.into_iter().map(|t| (t.uri.clone(), t)).collect();
+        Ok(Recent::New(plays.into_iter().filter_map(|(at, uri)| Some((at, known.get(&uri)?.clone()))).collect(), next))
+    }
+
+    /// Nothing when a newer try took the place of this one.
+    async fn ask(&self, id: String, scopes: Vec<&'static str>) -> Option<Res<librespot_oauth::OAuthToken>> {
         let no = {
             let mut n = self.login_no.lock().unwrap();
             *n += 1;
@@ -516,7 +644,7 @@ impl Back {
                 std::thread::sleep(Duration::from_millis(200));
             }
             let page = "<body style=\"background:#121212;color:#fff;font:24px sans-serif;display:grid;place-items:center;height:90vh\">You're logged in. You can close this tab.";
-            librespot_oauth::OAuthClientBuilder::new(&SessionConfig::default().client_id, BACK, vec!["streaming", "user-read-private", "user-library-read", "user-library-modify", "playlist-read-private", "playlist-read-collaborative", "user-follow-read"])
+            librespot_oauth::OAuthClientBuilder::new(&id, BACK, scopes)
                 .open_in_browser()
                 .with_custom_message(page)
                 .build()?
@@ -524,18 +652,10 @@ impl Back {
         })
         .await;
         match done {
-            Ok(Ok(t)) => {
-                if let Err(e) = self.connect(Credentials::with_access_token(t.access_token)).await {
-                    self.trouble("Logging in", e);
-                    self.say(Ev::NeedLogin);
-                }
-            }
-            other if *self.login_no.lock().unwrap() == no => {
-                note(&format!("login: {:?}", other.map(|r| r.err().map(|e| e.to_string()))));
-                self.say(Ev::Say("Logging in didn't work, please try again".into()));
-                self.say(Ev::NeedLogin);
-            }
-            _ => {} // replaced by a newer try
+            Ok(Ok(t)) => Some(Ok(t)),
+            _ if *self.login_no.lock().unwrap() != no => None,
+            Ok(Err(e)) => Some(Err(e.into())),
+            Err(e) => Some(Err(e.into())),
         }
     }
 
@@ -545,6 +665,9 @@ impl Back {
             s.shutdown();
         }
         let _ = std::fs::remove_file(dir().join("login.bin"));
+        let _ = std::fs::remove_file(dir().join("plays.bin"));
+        self.live.notify_one();
+        self.say(Ev::Live(false));
         let _ = std::fs::remove_file(dir().join("library.json"));
         let _ = std::fs::remove_dir_all(dir().join("pages"));
         self.from_disk.lock().unwrap().clear();
@@ -1144,6 +1267,24 @@ fn save_login(c: &Credentials) {
     }
 }
 
+/// The Client ID and what renews its access.
+fn load_live() -> Option<(String, String)> {
+    let b = std::fs::read(dir().join("plays.bin")).ok()?;
+    serde_json::from_slice(&seal(&b, false)?).ok()
+}
+
+fn save_live(l: &(String, String)) {
+    if let Some(b) = serde_json::to_vec(l).ok().and_then(|j| seal(&j, true)) {
+        let _ = std::fs::write(dir().join("plays.bin"), b);
+    }
+}
+
+/// When and what, and the place to go on from.
+fn read_recent(v: &Value) -> (Vec<(i64, String)>, Option<String>) {
+    let plays = v["items"].as_array().into_iter().flatten().filter_map(|i| Some((crate::stats::moment(i["played_at"].as_str()?)?, i["track"]["uri"].as_str()?.to_owned()))).collect();
+    (plays, v["cursors"]["after"].as_str().map(str::to_owned))
+}
+
 fn seal(b: &[u8], lock: bool) -> Option<Vec<u8>> {
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Cryptography::*;
@@ -1279,6 +1420,13 @@ pub fn note(s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_plays_are_read() {
+        let v = serde_json::json!({"items": [{"played_at": "2026-12-31T07:15:06.123Z", "track": {"uri": "spotify:track:a", "duration_ms": 1}}, {"played_at": "soon", "track": {}}, {}], "cursors": {"after": "123", "before": "1"}});
+        assert_eq!(read_recent(&v), (vec![(1_798_701_306, "spotify:track:a".into())], Some("123".into())));
+        assert_eq!(read_recent(&serde_json::json!({"items": [], "cursors": null})), (vec![], None));
+    }
 
     #[test]
     fn messages_survive_a_round_trip_and_bad_input() {
