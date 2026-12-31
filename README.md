@@ -44,7 +44,7 @@ Coming from the Spotify app? **Settings > Import from the Spotify app** brings o
 - **Lyrics:** a full page that fills in word by word where the timing is known
 - **Beside the song:** a lyrics preview, the artist, the credits and what plays next
 - **Mini player:** a small window that stays on top
-- **Listening stats:** minutes, top songs and top artists for each week. They're live and count every device, from the same list as Spotify's Recents page. For older weeks, open the [listening history](https://www.spotify.com/account/privacy/) Spotify sends you.
+- **Listening stats:** minutes, top songs and top artists for each week. They're live and count every device, from Spotify's own log of your plays, which goes back about two weeks. For older weeks, open the [listening history](https://www.spotify.com/account/privacy/) Spotify sends you.
 - **Friend activity:** what the people you follow play, if Spotify passes it on
 - **Sound:** a six-band equalizer with presets, volume levelling and crossfade
 - **Local files:** music from your PC, also inside your playlists

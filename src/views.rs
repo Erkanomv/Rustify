@@ -2370,7 +2370,7 @@ fn stats(app: &mut App, ui: &mut Ui, r: Rect, week: Option<i32>) {
     y += 72.0;
     ui.g.text(if monday == this { "This week" } else { "Week in review" }, 24.0, W::Bold, x, y, w, WHITE);
     let nw = ui.g.text(&crate::stats::week_name(monday), 14.0, W::Regular, x, y + 26.0, w, SUB);
-    let live = app.stats.counted_to > 0;
+    let live = app.stats.known_to > 0;
     if live && monday == this {
         ui.g.circle(x + nw + 18.0, y + 26.0, 4.0, RUST);
         ui.g.text("Live from all your devices", 14.0, W::Regular, x + nw + 30.0, y + 26.0, w, SUB);

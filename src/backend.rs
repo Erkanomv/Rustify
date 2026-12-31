@@ -608,7 +608,7 @@ impl Back {
 
     /// Looks once a minute for what was played on any device, in the list behind Spotify's own Recents page.
     async fn watch_plays(self: Arc<Self>) {
-        let mut noted = block_in_place(|| load::<crate::stats::Stats>("stats.json")).map_or(0, |s| s.counted_to);
+        let mut noted = block_in_place(|| load::<crate::stats::Stats>("stats.json")).map_or(0, |s| s.known_to);
         let mut told = false;
         loop {
             // the first look comes right after connecting
