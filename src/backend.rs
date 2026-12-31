@@ -216,12 +216,16 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
         async move {
             block_in_place(crate::update::tidy);
             loop {
-                match crate::update::look(&b.http).await {
+                let mut wait = 3600;
+                match crate::update::look(&b.http, env!("CARGO_PKG_VERSION")).await {
                     Ok(Some(n)) => b.say(Ev::Update(n, Step::Out)),
                     Ok(None) => {}
-                    Err(e) => note(&format!("looking for updates: {e}")),
+                    Err(e) => {
+                        note(&format!("looking for updates: {e}"));
+                        wait = 300;
+                    }
                 }
-                tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+                tokio::time::sleep(Duration::from_secs(wait)).await;
             }
         }
     });

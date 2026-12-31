@@ -30,4 +30,8 @@ jobs:
           gh release view $v *> $null
           if ($LASTEXITCODE -eq 0) { "$v is out already"; exit 0 }
           Copy-Item target/release/rustify.exe Rustify.exe
-          gh release create $v Rustify.exe --title "Rustify $v" --generate-notes --target $env:GITHUB_SHA
+          # what Rustify reads to find updates
+          $sha = (Get-FileHash Rustify.exe -Algorithm SHA256).Hash.ToLower()
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$v/Rustify.exe"
+          @{ tag_name = $v; assets = @(@{ name = 'Rustify.exe'; digest = "sha256:$sha"; browser_download_url = $url }) } | ConvertTo-Json -Depth 5 | Set-Content latest.json -Encoding utf8NoBOM
+          gh release create $v Rustify.exe latest.json --title "Rustify $v" --generate-notes --target $env:GITHUB_SHA

@@ -6,7 +6,8 @@ use std::time::Duration;
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const LATEST: &str = "https://api.github.com/repos/Erkanomv/Rustify/releases/latest";
+/// Written by the release build, like the answer of GitHub's API. The API itself only answers 60 times an hour per connection.
+const LATEST: &str = "https://github.com/Erkanomv/Rustify/releases/latest/download/latest.json";
 const FROM: &str = "https://github.com/Erkanomv/Rustify/releases/download/";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,12 +43,12 @@ fn read(v: &Value, have: &str) -> Option<News> {
     (url.starts_with(FROM) && sha.len() == 64).then(|| News { version: tag.trim_start_matches('v').into(), url: url.into(), sha: sha.to_lowercase() })
 }
 
-pub async fn look(http: &reqwest::Client) -> Res<Option<News>> {
+pub async fn look(http: &reqwest::Client, have: &str) -> Res<Option<News>> {
     let r = http.get(LATEST).send().await?;
     if r.status() == http::StatusCode::NOT_FOUND {
         return Ok(None); // no release yet
     }
-    Ok(read(&serde_json::from_slice(&r.error_for_status()?.bytes().await?)?, env!("CARGO_PKG_VERSION")))
+    Ok(read(&serde_json::from_slice(&r.error_for_status()?.bytes().await?)?, have))
 }
 
 /// Downloads it, makes sure it is what GitHub lists, and puts it where the running program is.
@@ -100,6 +101,17 @@ mod tests {
         assert!(read(&rel("v0.9.1", &ok), "0.9.1").is_none() && read(&rel("v0.9.0", &ok), "0.9.1").is_none());
         assert!(read(&rel("v0.10.0", "https://example.com/Rustify.exe"), "0.9.1").is_none());
         assert!(read(&json!({"tag_name": "v1.0.0", "assets": []}), "0.9.1").is_none() && read(&json!({}), "0.9.1").is_none());
+    }
+
+    /// Asks the real GitHub page, as an older version would.
+    #[tokio::test]
+    #[ignore]
+    async fn the_released_version_is_found() {
+        let n = look(&reqwest::Client::new(), "0.0.1").await.unwrap().expect("no release found");
+        println!("found {}", n.version);
+        let b = reqwest::get(&n.url).await.unwrap().bytes().await.unwrap();
+        let is: String = Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect();
+        assert_eq!(is, n.sha);
     }
 
     #[test]
