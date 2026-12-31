@@ -19,6 +19,7 @@ pub enum Route {
     Shelf(String, usize),
     Lyrics,
     Settings,
+    Account,
     /// What was listened to in one week, given by its Monday, or in this one.
     Stats(Option<i32>),
     /// Getting Spotify's player running.
@@ -100,6 +101,9 @@ pub enum Act {
     Login,
     SetUp,
     ForgetKey,
+    Explicit,
+    /// The window's own X: hides or quits, as set.
+    Shut,
     Web(&'static str),
     Logout,
     Menu(f32, f32, Vec<(String, &'static str, Act)>),
@@ -303,6 +307,15 @@ pub struct App {
     pub sel: Sel,
     /// Pages that couldn't be loaded.
     pub failed: HashSet<String>,
+    /// The song that starts now may blend with the one before.
+    blend: bool,
+    /// The page drawn last, so a new one can fade in.
+    pub seen: u64,
+    /// The panel on the right, also while it closes.
+    pub right_was: u8,
+    pub account: Option<Account>,
+    /// Closing really closes, even when the window otherwise only hides.
+    pub quitting: bool,
     /// Songs that fit a playlist, none while they're on their way.
     pub ideas: HashMap<String, Vec<Arc<Track>>>,
     /// Songs being dragged to a playlist.
@@ -419,6 +432,11 @@ impl App {
             lib_drag: None,
             sel: Sel::default(),
             failed: HashSet::new(),
+            blend: false,
+            seen: 0,
+            right_was: 1,
+            account: None,
+            quitting: false,
             ideas: HashMap::new(),
             song_drag: vec![],
             own: None,
@@ -512,6 +530,7 @@ impl App {
                 }
                 // the page on screen may have been opened before the connection was up
                 self.asked.clear();
+                self.failed.clear();
                 self.pics_asked.clear();
                 if let Route::Page(u) = self.route().clone() {
                     self.fetch(&u);
@@ -638,7 +657,6 @@ impl App {
                 }
             }
             Ev::NoPage(uri) => {
-                self.asked.remove(&uri);
                 self.failed.insert(uri);
             }
             Ev::Suggest(uri, t) => drop(self.ideas.insert(uri, t)),
@@ -717,7 +735,8 @@ impl App {
                     if self.p.misses < 5 { self.next(true) } else { self.p.playing = false }
                 }
             }
-            Ev::More(ctx, t) => {
+            Ev::More(ctx, mut t) => {
+                t.retain(|t| self.set.allows(t));
                 if self.p.ctx.uri == ctx && !t.is_empty() {
                     let n = self.p.list.len();
                     self.p.order.extend(n..n + t.len());
@@ -748,7 +767,8 @@ impl App {
                 self.stats.played(older, new, crate::stats::local_day);
                 self.send(Cmd::SaveStats(Box::new(self.stats.clone())));
             }
-            Ev::Soloist(_) => {} // the backend keeps that one
+            Ev::Account(a) => self.account = Some(a),
+            Ev::Soloist(_) | Ev::Quiet => {} // the backend keeps those
         }
     }
 
@@ -762,7 +782,9 @@ impl App {
 
     /// Gets a page ready. Shows what's in memory at once and quietly refreshes it when it's older than ten minutes.
     pub fn fetch(&mut self, uri: &str) {
-        if self.asked.get(uri).is_some_and(|t| t.elapsed().as_secs() < 600) {
+        // one that failed is asked for again after a moment, not with every frame that shows it
+        let keep = if self.failed.contains(uri) { 5 } else { 600 };
+        if self.asked.get(uri).is_some_and(|t| t.elapsed().as_secs() < keep) {
             return;
         }
         self.asked.insert(uri.to_owned(), Instant::now());
@@ -806,6 +828,7 @@ impl App {
     // ---------- playing ----------
 
     fn start(&mut self, t: Arc<Track>, ms: u32) {
+        let blend = std::mem::take(&mut self.blend);
         if !self.running {
             if self.player != Status::Ready && !self.demo && !is_local(&t.uri) {
                 self.p.cur = Some(t);
@@ -818,7 +841,7 @@ impl App {
                 }
                 return;
             }
-            self.send(Cmd::Play(t.uri.clone(), ms));
+            self.send(Cmd::Play(t.uri.clone(), ms, blend));
         }
         self.send(Cmd::Art(t.uri.clone(), t.cover.clone()));
         self.p.cur = Some(t.clone());
@@ -848,6 +871,7 @@ impl App {
     }
 
     fn next(&mut self, auto: bool) {
+        self.blend = auto; // only a song that follows by itself blends in
         if auto && self.set.repeat == 2 {
             if let Some(t) = self.p.cur.clone() {
                 self.start(t, 0);
@@ -862,6 +886,7 @@ impl App {
         } else if self.set.repeat >= 1 && !self.p.order.is_empty() {
             self.p.idx = 0;
         } else {
+            self.blend = false;
             self.p.playing = false;
             self.p.set_pos(0);
             self.p.loaded = false;
@@ -877,8 +902,12 @@ impl App {
         if is_gone(&t.uri) {
             return self.say("That file isn't in your folders for local files");
         }
-        let at = tracks[..at].iter().filter(|t| !is_gone(&t.uri)).count();
-        tracks.retain(|t| !is_gone(&t.uri));
+        if !self.set.allows(&t) {
+            return self.say("Explicit songs are turned off in Settings");
+        }
+        let fits = |t: &Arc<Track>| !is_gone(&t.uri) && self.set.allows(t);
+        let at = tracks[..at].iter().filter(|t| fits(t)).count();
+        tracks.retain(fits);
         self.p.list = tracks;
         self.p.more_after = 0;
         self.p.arrange(at, self.set.shuffle, seed());
@@ -947,7 +976,7 @@ impl App {
         }
         if let Some(t) = self.typed_at {
             // ask while typing, but not for every letter
-            if t.elapsed().as_millis() >= 120 {
+            if t.elapsed().as_millis() >= 60 {
                 self.typed_at = None;
                 let q = self.field.text.trim().to_lowercase();
                 if !q.is_empty() && !self.found.contains_key(&q) {
@@ -1013,6 +1042,9 @@ impl App {
         if let Route::Page(u) = &r {
             self.fetch(u);
         }
+        if r == Route::Account && self.signed_in {
+            self.send(Cmd::Account);
+        }
         if let Route::Search(q) = &r
             && !self.found.contains_key(q)
         {
@@ -1037,7 +1069,7 @@ impl App {
                 if self.p.ctx.uri == uri && self.p.cur.is_some() {
                     return self.act(Act::Toggle, ui);
                 }
-                match self.tracks_of(&uri) {
+                match self.tracks_of(&uri).map(|(t, c)| (t.into_iter().filter(|t| self.set.allows(t)).collect::<Vec<_>>(), c)) {
                     Some((t, ctx)) if !t.is_empty() => {
                         let at = if self.set.shuffle { (seed() % t.len() as u64) as usize } else { 0 };
                         self.play_from(t, at, ctx)
@@ -1112,13 +1144,15 @@ impl App {
                     self.sel = Sel { ctx: uri, here: self.here, songs: self.shown(&l).to_vec(), from: None };
                 }
             }
-            Act::Queue(t) => {
+            Act::Queue(mut t) => {
+                let n = t.len();
+                t.retain(|t| self.set.allows(t));
+                self.say(if t.len() < n { "Explicit songs are turned off in Settings" } else { "Added to queue" });
                 self.p.queue.extend(t);
-                self.say("Added to queue");
             }
             Act::QueueAll(uri) => match self.tracks_of(&uri) {
                 Some((t, _)) if !t.is_empty() => {
-                    self.p.queue.extend(t);
+                    self.p.queue.extend(t.into_iter().filter(|t| self.set.allows(t)));
                     self.say("Added to queue");
                 }
                 _ => {
@@ -1131,6 +1165,12 @@ impl App {
                 self.set.pins.insert(uri, on);
                 self.dirty_set = true;
                 self.apply_pins();
+            }
+            Act::Keep(uri, on) if uri.contains(":user:") => {
+                if let Some(Page::Artist(a)) = self.pages.get_mut(&uri) {
+                    (a.followed, a.followers) = (Some(on), if on { a.followers + 1 } else { a.followers.saturating_sub(1) });
+                }
+                self.send(Cmd::Keep(uri, on));
             }
             Act::Keep(uri, on) => {
                 if !on {
@@ -1289,7 +1329,7 @@ impl App {
             }
             Act::Eq => {
                 self.dirty_set = !ui.i.down;
-                self.send(Cmd::Eq(self.set.eq_on, self.set.eq));
+                self.send(Cmd::Eq(self.set.eq()));
             }
             Act::AddFolder => self.send(Cmd::PickFolder),
             Act::History => self.send(Cmd::History),
@@ -1340,6 +1380,7 @@ impl App {
             }
             Act::Retry(uri) => {
                 self.failed.remove(&uri);
+                self.asked.remove(&uri);
                 self.fetch(&uri);
             }
             Act::Refresh(uri) => {
@@ -1363,6 +1404,16 @@ impl App {
             Act::SetUp => {
                 let key = std::mem::take(&mut self.key).text;
                 self.send(Cmd::SetUp(key));
+            }
+            Act::Explicit => {
+                self.set.explicit ^= true;
+                let set = &self.set;
+                self.p.queue.retain(|t| set.allows(t));
+                // the rest of what's playing follows the new rule at once
+                let (list, order, idx) = (&self.p.list, &mut self.p.order, self.p.idx);
+                let mut n = 0;
+                order.retain(|i| { n += 1; n <= idx + 1 || set.allows(&list[*i]) });
+                self.dirty_set = true;
             }
             Act::ForgetKey => self.send(Cmd::ForgetKey),
             Act::Logout => {
@@ -1398,7 +1449,7 @@ impl App {
                 self.dirty_set = true;
                 self.win.push(a);
             }
-            a @ (Act::Full | Act::Mini | Act::Quit | Act::Restart | Act::Minimize | Act::Maximize | Act::Copy(_) | Act::Web(_)) => self.win.push(a),
+            a @ (Act::Full | Act::Mini | Act::Quit | Act::Shut | Act::Restart | Act::Minimize | Act::Maximize | Act::Copy(_) | Act::Web(_)) => self.win.push(a),
         }
     }
 

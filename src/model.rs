@@ -97,6 +97,9 @@ pub struct Artist {
     pub listeners: u64,
     #[serde(default)]
     pub verified: bool,
+    /// For people: whether the account follows them. Artists are found in the library.
+    #[serde(default)]
+    pub followed: Option<bool>,
 }
 
 /// Someone who worked on a song, with everything they did.
@@ -282,6 +285,13 @@ pub struct Settings {
     pub lyrics_blur: bool,
     /// Megabytes of covers kept on the disk.
     pub cache_mb: u32,
+    pub mono: bool,
+    /// Songs marked as explicit may play.
+    pub explicit: bool,
+    /// Closing the window keeps the music going, next to the clock.
+    pub tray: bool,
+    /// No gliding and fading.
+    pub still: bool,
     /// New versions install themselves.
     pub auto_update: bool,
     /// The version whose banner was closed.
@@ -328,12 +338,41 @@ impl Default for Settings {
             lyrics_size: 36.0,
             lyrics_blur: true,
             cache_mb: 400,
+            mono: false,
+            explicit: true,
+            tray: false,
+            still: false,
             auto_update: false,
             skip: String::new(),
             sorts: Default::default(),
             mini: None,
         }
     }
+}
+
+impl Settings {
+    /// What the sound goes through. Mono needs the same detour as the equalizer.
+    pub fn eq(&self) -> crate::sound::Eq {
+        (self.eq_on || self.mono, if self.eq_on { self.eq } else { [0.0; 6] }, self.mono)
+    }
+
+    pub fn allows(&self, t: &Track) -> bool {
+        self.explicit || !t.explicit
+    }
+}
+
+/// What Spotify says about the account itself.
+#[derive(Clone, Default, Debug)]
+pub struct Account {
+    pub user: String,
+    pub plan: String,
+    pub family: bool,
+    pub country: String,
+    pub language: String,
+    pub mail_ok: Option<bool>,
+    pub explicit_ok: bool,
+    pub followers: u64,
+    pub following: u64,
 }
 
 /// 0 as the playlist is, 1 title, 2 artist, 3 album, 4 date added, 5 length; and whether it's turned around.

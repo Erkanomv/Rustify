@@ -78,6 +78,8 @@ pub struct Ui {
     /// Where the mouse button went down.
     pub from: (f32, f32),
     anims: HashMap<u64, f32>,
+    /// Nothing glides, for people who'd rather not have movement.
+    pub still: bool,
     scrolls: HashMap<u64, Scroll>,
     covers: Vec<Rect>,
     covers_next: Vec<Rect>,
@@ -111,6 +113,7 @@ impl Ui {
             drag: None,
             from: (0.0, 0.0),
             anims: HashMap::new(),
+            still: false,
             scrolls: HashMap::new(),
             covers: vec![],
             covers_next: vec![],
@@ -197,6 +200,10 @@ impl Ui {
 
     /// Eases a value towards `to`; `rate` is how many times per second it closes most of the gap.
     pub fn ease(&mut self, id: u64, to: f32, rate: f32) -> f32 {
+        if self.still {
+            self.anims.insert(id, to);
+            return to;
+        }
         let v = self.anims.entry(id).or_insert(to);
         *v += (to - *v) * (1.0 - (-rate * self.dt).exp());
         if (to - *v).abs() < 0.004 {
@@ -205,6 +212,14 @@ impl Ui {
             self.more = true;
         }
         *v
+    }
+
+    /// How far something that just opened has faded in.
+    pub fn appear(&mut self, id: u64, new: bool) -> f32 {
+        if new {
+            self.settle(id, 0.0);
+        }
+        self.ease(id, 1.0, 22.0)
     }
 
     /// Puts an eased value somewhere at once.
@@ -266,7 +281,6 @@ impl Ui {
         let bar_h = (view.h * view.h / content).max(32.0);
         let pos = self.scrolls.get(&key).map_or(0.0, |s| s.pos);
         let y = view.y + (view.h - bar_h) * pos / max;
-        let thumb = rect(view.right() - 9.0, y, 9.0, bar_h);
         let bid = id((key, "bar"));
         let h = self.hit(bid, rect(view.right() - 12.0, y, 12.0, bar_h));
         if h.over && self.i.pressed {
@@ -284,7 +298,9 @@ impl Ui {
         let near = self.over(view) || held;
         let a = self.ease(id((key, "bar a")), if near { 1.0 } else { 0.0 }, 9.0);
         let tone = if held { 0.7 } else if h.over { 0.5 } else { 0.3 };
-        self.g.fill(thumb, WHITE.a(a * tone));
+        // slim at rest, fuller once the cursor is on it
+        let fat = self.ease(id((key, "bar w")), if h.over || held { 8.0 } else { 6.0 }, 20.0);
+        self.g.round(rect(view.right() - 2.0 - fat, y + 2.0, fat, bar_h - 4.0), fat / 2.0, WHITE.a(a * tone));
     }
 
     // ---------- small shared controls ----------

@@ -49,14 +49,17 @@ Coming from the Spotify app? **Settings > Import from the Spotify app** brings o
 - **Mini player:** a small window that stays on top
 - **Listening stats:** minutes, top songs and top artists for each week. They're live and count every device, from Spotify's own log of your plays, which goes back about two weeks. While Rustify is open it also times what plays on your other devices. For older weeks, open the [listening history](https://www.spotify.com/account/privacy/) Spotify sends you.
 - **Friend activity:** what the people you follow play, if Spotify passes it on
-- **Sound:** a six-band equalizer with presets, volume levelling and crossfade
+- **Sound:** a six-band equalizer with 22 presets, volume levelling, mono, and crossfade that also blends your own files
+- **Account:** your plan and details, and who can see each of your playlists
+- **People:** open someone's profile and follow them
+- **Closing:** if you switch it on, the X hides Rustify next to the clock and the music goes on
 - **Local files:** music from your PC, also inside your playlists
 - **Jam:** start one and share its Spotify link, or join a friend's
 - **Updates:** a banner tells you about a new version, or it installs by itself if you switch that on. Your data stays
 
-Crossfade and joining a Jam are new and hardly tested.
+Blending your own files, following people and joining a Jam are new and hardly tested.
 
-**Not included:** podcasts, music videos, playing on other devices, lossless audio and following people.
+**Not included:** podcasts, music videos, playing on other devices, and lossless audio.
 
 ## Keys
 

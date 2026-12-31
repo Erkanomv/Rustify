@@ -209,6 +209,9 @@ fn describe(name: &str, desc: &str) -> pl::ListAttributes {
     pl::ListAttributes { name: Some(name.into()), description: Some(desc.into()), ..Default::default() }
 }
 
+/// Asking whom one follows, following and unfollowing are one document with three parts.
+const PEOPLE: &str = "c00e0cb6c7766e7230fc256cf4fe07aec63b53d1160a323940fce7b664e95596";
+
 impl Back {
     async fn get(&self, path: &str) -> Res<Value> {
         let s = self.session()?;
@@ -216,7 +219,7 @@ impl Back {
     }
 
     /// One of the questions the newer services know by the fingerprint of its text.
-    async fn ask(&self, name: &str, print: &str, about: Value) -> Res<Value> {
+    pub(super) async fn ask(&self, name: &str, print: &str, about: Value) -> Res<Value> {
         let s = self.session()?;
         let body = serde_json::to_vec(&serde_json::json!({"variables": about, "operationName": name, "extensions": {"persistedQuery": {"version": 1, "sha256Hash": print}}}))?;
         let mut v = self.post(&s, "https://api-partner.spotify.com/pathfinder/v2/query", body).await?;
@@ -323,6 +326,11 @@ impl Back {
         }
         artists.sort_by_key(|(a, n)| std::cmp::Reverse((a.name.to_lowercase() == q, a.name.to_lowercase().starts_with(q), *n)));
         artists.truncate(12);
+        if !tracks.is_empty() {
+            // the songs don't wait for the artists' pictures
+            let named = artists.iter().map(|(a, _)| Card { uri: a.uri.clone(), title: a.name.clone(), sub: String::new(), cover: String::new(), round: true }).collect();
+            self.say(Ev::Found(q.into(), Found { tracks: tracks.clone(), artists: named, albums: albums.clone(), playlists: vec![], people: vec![] }));
+        }
         let ids: Vec<String> = artists.into_iter().map(|a| a.0.uri).collect();
         let faces = self.batch::<meta::Artist>(ExtensionKind::ARTIST_V4, &ids).await.unwrap_or_default();
         let lib: Library = block_in_place(|| load("library.json")).unwrap_or_default();
@@ -380,13 +388,33 @@ impl Back {
     pub(super) async fn profile(&self, uri: &str) -> Res<Page> {
         let id = uri.rsplit(':').next().unwrap_or_default();
         let s = self.session()?;
-        let v: Value = serde_json::from_slice(&s.spclient().get_user_profile(id, Some(50), Some(20)).await?)?;
+        let (v, follows) = tokio::join!(async { s.spclient().get_user_profile(id, Some(50), Some(20)).await }, self.ask("isFollowingUsers", PEOPLE, serde_json::json!({"uris": [uri]})));
+        let v: Value = serde_json::from_slice(&v?)?;
+        let followed = follows.ok().and_then(|f| f["users"][0]["following"].as_bool()).filter(|_| id != s.username());
         let of = |k: &str, round: bool| {
             list(&v[k]).map(|p| Card { uri: text(&p["uri"]), title: text(&p["name"]), sub: if round { "Artist".into() } else { format!("By {}", text(&p["owner_name"])) }, cover: short(p["image_url"].as_str().unwrap_or_default()), round }).filter(|c| opens(&c.uri)).collect::<Vec<_>>()
         };
         let mut shelves = vec![Shelf { title: "Public playlists".into(), cards: of("public_playlists", false) }, Shelf { title: RECENT_ARTISTS.into(), cards: of("recently_played_artists", true) }];
         shelves.retain(|s| !s.cards.is_empty());
-        Ok(Page::Artist(Artist { uri: uri.into(), name: text(&v["name"]), cover: short(v["image_url"].as_str().unwrap_or_default()), shelves, followers: v["followers_count"].as_u64().unwrap_or(0), label: "Profile".into(), ..Default::default() }))
+        Ok(Page::Artist(Artist { uri: uri.into(), name: text(&v["name"]), cover: short(v["image_url"].as_str().unwrap_or_default()), shelves, followers: v["followers_count"].as_u64().unwrap_or(0), label: "Profile".into(), followed, ..Default::default() }))
+    }
+
+    pub(super) async fn account(&self) -> Res<Account> {
+        let s = self.session()?;
+        let user = s.username();
+        let v: Value = serde_json::from_slice(&s.spclient().get_user_profile(&user, Some(0), Some(0)).await?).unwrap_or_default();
+        let of = |k: &str| s.get_user_attribute(k).unwrap_or_default();
+        Ok(Account {
+            plan: Some(of("name")).filter(|n| !n.is_empty()).unwrap_or(of("type")),
+            family: !of("multiuserplan-member-type").is_empty(),
+            country: s.country(),
+            language: of("preferred-locale"),
+            mail_ok: s.get_user_attribute("is_email_verified").map(|v| v == "1" || v == "true"),
+            explicit_ok: !s.filter_explicit_content(),
+            followers: v["followers_count"].as_u64().unwrap_or(0),
+            following: v["following_count"].as_u64().unwrap_or(0),
+            user,
+        })
     }
 
     /// Who is on a song, as (name, role).
@@ -523,6 +551,11 @@ impl Back {
 
     /// Puts something into the library or takes it out. A playlist of one's own that's taken out is deleted, as in Spotify.
     pub(super) async fn keep(&self, uri: &str, on: bool) -> Res<()> {
+        if let Some((_, who)) = uri.split_once(":user:") {
+            let name = if on { "followUsers" } else { "unfollowUsers" };
+            let v = self.ask(name, PEOPLE, serde_json::json!({"usernames": [who]})).await?;
+            return if list(&v[name]["responses"]).any(|r| r["result"].as_bool() == Some(true)) { Ok(()) } else { Err("Spotify didn't take it".into()) };
+        }
         if !uri.contains(":playlist:") {
             return self.mark(if uri.contains(":artist:") { "artist" } else { "collection" }, &[uri.to_owned()], on).await;
         }

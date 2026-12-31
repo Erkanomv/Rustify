@@ -43,7 +43,7 @@ fn list(uri: &str) -> Page {
             (0..7).map(|i| { let a = (n + i * k) % 8; Card { uri: format!("spotify:album:demo{a}"), title: ALBUMS[a].into(), sub: format!("{} • Album", 2026 - i), cover: format!("demo:{a}"), round: false } }).collect()
         };
         let others = (1..8).map(|i| { let a = (n + i) % 8; Card { uri: format!("spotify:artist:demo{a}"), title: ARTISTS[a].into(), sub: "Artist".into(), cover: format!("demo:{}", a + 20), round: true } }).collect();
-        return Page::Artist(Artist {
+        return Page::Artist(Artist { followed: None,
             uri: uri.into(),
             name: ARTISTS[n % 8].into(),
             cover: format!("demo:{}", n + 20),
@@ -170,7 +170,7 @@ pub fn run(rx: std::sync::mpsc::Receiver<Cmd>, ev: Sender<Ev>, wake: impl Fn()) 
             Ok(Cmd::Search(q)) => { let f = search(&q); Ev::Found(q, f) }
             Ok(Cmd::Pic(p, px)) => { let c = cover(p[5..].parse().unwrap_or(0), px); let t = crate::gfx::tint(&c); Ev::Pic(p, px, Some((c, Some(t)))) }
             Ok(Cmd::Art(u, p)) => Ev::Art(u, bmp(&cover(p[5..].parse().unwrap_or(0), 300))),
-            Ok(Cmd::Play(u, ms)) => { now = Some((u.clone(), Instant::now(), ms, true)); Ev::Playing(u, ms) }
+            Ok(Cmd::Play(u, ms, _)) => { now = Some((u.clone(), Instant::now(), ms, true)); Ev::Playing(u, ms) }
             Ok(Cmd::Pause) => { let Some(n) = &mut now else { continue }; n.2 = at(n); n.3 = false; Ev::Paused(n.0.clone(), n.2) }
             Ok(Cmd::Resume) => { let Some(n) = &mut now else { continue }; n.1 = Instant::now(); n.3 = true; Ev::Playing(n.0.clone(), n.2) }
             Ok(Cmd::Seek(ms)) => { let Some(n) = &mut now else { continue }; (n.1, n.2) = (Instant::now(), ms); if n.3 { Ev::Playing(n.0.clone(), ms) } else { Ev::Paused(n.0.clone(), ms) } }
@@ -191,6 +191,7 @@ pub fn run(rx: std::sync::mpsc::Receiver<Cmd>, ev: Sender<Ev>, wake: impl Fn()) 
                 Ev::Browse(tiles.iter().enumerate().map(|(i, (t, c))| Tile { title: t.to_string(), color: *c, cover: format!("demo:{}", i + 70), uri: String::new() }).collect())
             }
             Ok(Cmd::Credits(u, _)) => Ev::Credits(u, [("Nova Lane", "Main Artist • Background Vocalist • Composer", "spotify:artist:demo0"), ("R. Made-Up", "Composer • Lyricist", ""), ("Paula Harbor", "Producer", "")].map(|(a, b, c)| Credit { name: a.into(), roles: b.into(), uri: c.into() }).to_vec()),
+            Ok(Cmd::Account) => Ev::Account(Account { user: "robin.demo".into(), plan: "Premium".into(), family: true, country: "DE".into(), language: "en".into(), mail_ok: Some(true), explicit_ok: true, followers: 12, following: 8 }),
             Ok(Cmd::Friends) => {
                 let now = crate::app::unix_now();
                 let f = |i: usize, name: &str, ago: i64| { let t = track(i * 5); Friend { uri: format!("spotify:user:demo{i}"), name: name.into(), pic: format!("demo:{}", i + 90), song: Some((Named { name: t.title.clone(), uri: t.uri.clone() }, t.artist_line(), Named { name: LISTS[i].into(), uri: format!("spotify:playlist:demo{i}") })), at: now - ago, recent: String::new() } };

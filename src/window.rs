@@ -20,12 +20,13 @@ use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
+use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
 const WAKE: u32 = WM_APP + 1;
 const SHOW: u32 = WM_APP + 2;
+const TRAY: u32 = WM_APP + 3;
 const CLASS: PCWSTR = w!("RustifyWindow");
 
 struct State {
@@ -67,6 +68,7 @@ impl State {
         self.app.now = unix_now();
         self.news();
         self.keys();
+        self.ui.still = self.app.set.still;
         self.ui.begin(dt);
         self.hot = views::draw(&mut self.app, &mut self.ui);
         let acted = !self.app.acts.is_empty();
@@ -214,6 +216,7 @@ pub fn shot(args: &[String]) -> Result<()> {
                         acts.push(Act::Go(Route::Stats(None)));
                     }
                     "stats" => acts.push(Act::Go(Route::Stats(None))),
+                    "account" => acts.push(Act::Go(Route::Account)),
                     "browse" => acts.push(Act::Go(Route::Browse)),
                     "settings" => {
                         if !real {
@@ -396,7 +399,7 @@ pub fn run(demo: bool, away: bool, again: bool) -> Result<()> {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            let asleep = IsIconic(hwnd).as_bool();
+            let asleep = asleep(hwnd);
             let wait = with(|s| if (s.due > 0 || s.ui.more) && !asleep { 0.0 } else if asleep { if s.app.p.playing { 5.0 } else { f32::MAX } } else { s.ui.wake - s.last.elapsed().as_secs_f32() }).unwrap_or(0.0);
             if wait > 0.001 {
                 let ms = if wait > 1e6 { INFINITE } else { (wait * 1000.0).ceil() as u32 };
@@ -412,7 +415,7 @@ pub fn run(demo: bool, away: bool, again: bool) -> Result<()> {
 /// Draws one frame, then does what it asked of the window.
 unsafe fn tick(hwnd: HWND) -> Result<()> {
     unsafe {
-        let asleep = IsIconic(hwnd).as_bool();
+        let asleep = asleep(hwnd);
         let Some((acts, cursor, title)) = with(|s| -> Result<_> {
             if asleep {
                 s.doze();
@@ -466,7 +469,11 @@ unsafe fn tick(hwnd: HWND) -> Result<()> {
             match a {
                 Act::Minimize => drop(ShowWindow(hwnd, SW_MINIMIZE)),
                 Act::Maximize => drop(ShowWindow(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE })),
-                Act::Quit => drop(PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))),
+                Act::Shut => drop(PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))),
+                Act::Quit => {
+                    with(|s| s.app.quitting = true);
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
                 Act::Copy(s) => {
                     copy(&s);
                     with(|st| {
@@ -480,6 +487,7 @@ unsafe fn tick(hwnd: HWND) -> Result<()> {
                     if let Ok(exe) = std::env::current_exe()
                         && std::process::Command::new(exe).arg("--restart").spawn().is_ok()
                     {
+                        with(|s| s.app.quitting = true);
                         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
                 }
@@ -585,6 +593,54 @@ unsafe fn mini(hwnd: HWND) {
         let r = last.filter(seen).unwrap_or(corner);
         SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !(WS_MAXIMIZEBOX.0 | WS_MAXIMIZE.0)) as isize);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), r[0], r[1], r[2], r[3], SWP_FRAMECHANGED);
+    }
+}
+
+/// Nobody can see the window, so nothing is drawn.
+unsafe fn asleep(hwnd: HWND) -> bool {
+    unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() }
+}
+
+static TASKBAR: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+
+/// Puts Rustify's icon next to the clock, or takes it away. Says whether that worked: without it nobody could get the window back.
+unsafe fn tray(hwnd: HWND, on: bool) -> bool {
+    unsafe {
+        let mut n = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: TRAY, ..Default::default() };
+        if on {
+            let inst = GetModuleHandleW(None).unwrap_or_default();
+            n.hIcon = LoadIconW(Some(inst.into()), PCWSTR(1 as _)).unwrap_or_default();
+            for (a, b) in n.szTip.iter_mut().zip("Rustify".encode_utf16()) {
+                *a = b;
+            }
+            Shell_NotifyIconW(NIM_DELETE, &n).ok().ok();
+        }
+        Shell_NotifyIconW(if on { NIM_ADD } else { NIM_DELETE }, &n).as_bool()
+    }
+}
+
+unsafe fn tray_menu(hwnd: HWND) {
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        let playing = with(|s| s.app.p.playing) == Some(true);
+        for (i, t) in [w!("Open Rustify"), if playing { w!("Pause") } else { w!("Play") }, w!("Next"), w!("Previous"), w!("Quit")].into_iter().enumerate() {
+            let _ = AppendMenuW(m, MF_STRING, i + 1, t);
+        }
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = SetForegroundWindow(hwnd); // otherwise the menu stays open after a click elsewhere
+        let hit = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None).0;
+        let _ = DestroyMenu(m);
+        let act = match hit {
+            1 => return drop(PostMessageW(Some(hwnd), SHOW, WPARAM(0), LPARAM(0))),
+            2 => Act::Toggle,
+            3 => Act::Next,
+            4 => Act::Prev,
+            5 => Act::Quit,
+            _ => return,
+        };
+        with(|s| s.app.acts.push(act));
+        let _ = PostMessageW(Some(hwnd), WAKE, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -796,17 +852,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 return done;
             }
             WAKE => {
-                if IsIconic(hwnd).as_bool() {
+                if asleep(hwnd) {
                     let _ = tick(hwnd);
                 }
                 with(|s| s.due = s.due.max(1));
                 return done;
             }
             SHOW => {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    tray(hwnd, false);
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    with(|s| s.due = 2);
+                }
                 if IsIconic(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
-                let _ = SetForegroundWindow(hwnd);
+                if !MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid() {
+                    let _ = SetForegroundWindow(hwnd); // not while being tested outside every screen
+                }
                 return done;
             }
             WM_ERASEBKGND => return LRESULT(1),
@@ -815,7 +878,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 with(|s| s.due = s.due.max(1));
                 return done;
             }
+            WM_CLOSE if with(|s| s.app.set.tray && !s.app.quitting && s.app.signed_in) == Some(true) && tray(hwnd, true) => {
+                with(|s| s.app.store());
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                return done;
+            }
+            TRAY => {
+                match lp.0 as u32 & 0xffff {
+                    WM_LBUTTONUP => drop(PostMessageW(Some(hwnd), SHOW, WPARAM(0), LPARAM(0))),
+                    WM_RBUTTONUP => tray_menu(hwnd),
+                    _ => {}
+                }
+                return done;
+            }
+            // Explorer restarted and forgot its icons
+            _ if m == *TASKBAR && !IsWindowVisible(hwnd).as_bool() => drop(tray(hwnd, true)),
             WM_CLOSE | WM_ENDSESSION => {
+                tray(hwnd, false);
                 if with(|s| s.app.mini) == Some(true) {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                     mini(hwnd); // the big window's place is the one to remember
@@ -896,6 +975,40 @@ mod tests {
     use super::*;
 
     /// Thousands of random clicks, scrolls and keys on a copy that only draws into memory: nothing may crash or crawl.
+    #[test]
+    #[ignore] // needs a taskbar to put the icon on
+    fn closing_hides_and_quitting_quits() {
+        unsafe {
+            let inst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            let name = w!("RustifyTest");
+            RegisterClassExW(&WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), hInstance: inst, lpszClassName: name, ..Default::default() });
+            let hwnd = CreateWindowExW(WS_EX_NOACTIVATE, name, name, WS_POPUP, -6000, 0, 900, 600, None, None, Some(inst), None).unwrap();
+            let mut st = state(Gfx::new().unwrap(), true, || {});
+            st.ui.g.attach(hwnd, 900, 600).unwrap();
+            (st.app.signed_in, st.app.set.tray) = (true, true);
+            S.with(|s| *s.borrow_mut() = Some(st));
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            assert!(!asleep(hwnd));
+            SendMessageW(hwnd, WM_CLOSE, None, None);
+            assert!(asleep(hwnd), "the X only hides it");
+            tick(hwnd).unwrap(); // goes on working without drawing
+            SendMessageW(hwnd, SHOW, None, None);
+            assert!(!asleep(hwnd), "the icon brings it back");
+            with(|s| s.app.acts.push(Act::Quit));
+            tick(hwnd).unwrap();
+            let (mut m, mut quit) = (MSG::default(), false);
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                quit |= m.message == WM_QUIT;
+                DispatchMessageW(&m);
+            }
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                quit |= m.message == WM_QUIT;
+            }
+            assert!(quit, "quitting really quits");
+            drop(S.with(|s| s.take()));
+        }
+    }
+
     #[test]
     fn media_keys_work_while_minimised() {
         let mut st = state(Gfx::new().unwrap(), true, || {});

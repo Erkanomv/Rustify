@@ -16,7 +16,8 @@ use protobuf::{EnumOrUnknown, Message};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::{JoinSet, block_in_place};
@@ -57,7 +58,8 @@ pub enum Cmd {
     Pic(String, u32),
     Art(String, String),
     Lyrics(Arc<Track>),
-    Play(String, u32),
+    /// A song, from where, and whether it may blend with the one before.
+    Play(String, u32, bool),
     Preload(String),
     Pause,
     Resume,
@@ -79,6 +81,7 @@ pub enum Cmd {
     Public(String, bool),
     Radio(String),
     Friends,
+    Account,
     SaveStats(Box<crate::stats::Stats>),
     /// Who made a song; `true` keeps quiet when it doesn't work.
     Credits(String, bool),
@@ -90,7 +93,7 @@ pub enum Cmd {
     Added(String),
     /// Download and install this version.
     Update(News),
-    Eq(bool, [f32; 6]),
+    Eq(sound::Eq),
     Tune(Tune),
     PickFolder,
     /// Asks for the listening history Spotify sent and reads it.
@@ -120,6 +123,9 @@ pub enum Ev {
     Folder(String),
     /// Soloist started as this process.
     Soloist(u32),
+    /// It has faded out under a file from this PC.
+    Quiet,
+    Account(Account),
     Library(Library),
     Page(Page),
     Found(String, Found),
@@ -179,19 +185,33 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
     let _in = rt.enter();
     let http = reqwest::Client::builder().user_agent("Rustify").timeout(Duration::from_secs(15)).build().expect("web client");
     let set = load::<Settings>("settings.json").unwrap_or_default();
+    // a file from this PC plays, not Soloist
+    let local = Arc::new(AtomicBool::new(false));
+    let hold: Arc<OnceLock<Arc<Back>>> = Arc::default();
     let sound = sound::start({
-        let (tx, wake) = (tx.clone(), wake.clone());
+        let (tx, wake, local, hold) = (tx.clone(), wake.clone(), local.clone(), hold.clone());
         move |e| {
+            if matches!(e, Ev::Quiet) {
+                // Soloist has faded out under a file
+                if let Some(b) = hold.get().filter(|_| local.load(Relaxed)) {
+                    b.player.send(Do::Pause);
+                }
+                return;
+            }
             let _ = tx.send(e);
             wake();
         }
     });
+    let _ = sound.send(S::Fade(set.crossfade as u32 * 1000));
     let _ = sound.send(S::Volume(set.volume));
-    let _ = sound.send(S::Eq(set.eq_on, set.eq));
+    let _ = sound.send(S::Eq(set.eq()));
     let player = Player::start(
         {
-            let (tx, wake, sound) = (tx.clone(), wake.clone(), Mutex::new(sound.clone()));
+            let (tx, wake, sound, local) = (tx.clone(), wake.clone(), Mutex::new(sound.clone()), local.clone());
             move |e| {
+                if matches!(e, Ev::Outside(_)) && local.swap(false, Relaxed) {
+                    let _ = sound.lock().unwrap().send(S::Stop(false)); // somebody picked a song elsewhere while a file played
+                }
                 if let Ev::Soloist(pid) = e {
                     let _ = sound.lock().unwrap().send(S::Soloist(pid));
                     return;
@@ -218,6 +238,7 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
         login_no: Mutex::new(0),
         jam_link: Mutex::new(None),
     });
+    let _ = hold.set(b.clone());
     rt.spawn(b.clone().stay_connected());
     rt.spawn(b.clone().watch_plays());
     rt.spawn(b.clone().time_plays());
@@ -240,37 +261,41 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
             }
         }
     });
-    let mut local = false; // a file from this PC plays, not Soloist
     while let Ok(cmd) = rx.recv() {
         let b = b.clone();
         match cmd {
             // these must keep their order, so they run right here; none of them waits
-            Cmd::Play(uri, ms) => {
+            Cmd::Play(uri, ms, blend) => {
+                local.store(is_local(&uri), Relaxed);
                 if is_local(&uri) {
-                    if !local {
-                        b.player.send(Do::Pause);
-                    }
-                    let _ = sound.send(S::Play(uri.clone(), ms));
+                    let _ = sound.send(S::Play(uri, ms, blend)); // it says when Soloist is quiet and can pause
                 } else {
-                    let _ = sound.send(S::Stop);
-                    b.player.send(Do::Play(uri.clone(), ms));
+                    let _ = sound.send(S::Stop(blend));
+                    b.player.send(Do::Play(uri, ms));
                 }
-                local = is_local(&uri);
             }
-            Cmd::Preload(uri) if is_local(&uri) => {} // starts when this one is over
+            Cmd::Preload(_) if local.load(Relaxed) => drop(sound.send(S::Follow)),
+            Cmd::Preload(uri) if is_local(&uri) => b.player.send(Do::Leave),
             Cmd::Preload(uri) => b.player.send(Do::Queue(uri)),
-            Cmd::Pause if local => drop(sound.send(S::Pause)),
-            Cmd::Resume if local => drop(sound.send(S::Resume)),
-            Cmd::Seek(ms) if local => drop(sound.send(S::Seek(ms))),
-            Cmd::Pause => b.player.send(Do::Pause),
+            Cmd::Resume if local.load(Relaxed) => drop(sound.send(S::Resume)),
+            Cmd::Seek(ms) if local.load(Relaxed) => drop(sound.send(S::Seek(ms))),
+            Cmd::Pause => {
+                let _ = sound.send(S::Pause); // a file may still be fading out
+                if !local.load(Relaxed) {
+                    b.player.send(Do::Pause);
+                }
+            }
             Cmd::Resume => b.player.send(Do::Resume),
             Cmd::Seek(ms) => b.player.send(Do::Seek(ms)),
             Cmd::Volume(v) => {
                 let _ = sound.send(S::Volume(v));
                 b.player.send(Do::Volume(v));
             }
-            Cmd::Eq(on, db) => drop(sound.send(S::Eq(on, db))),
-            Cmd::Tune(n) => b.player.send(Do::Tune(n)),
+            Cmd::Eq(eq) => drop(sound.send(S::Eq(eq))),
+            Cmd::Tune(n) => {
+                let _ = sound.send(S::Fade(n.fade as u32 * 1000));
+                b.player.send(Do::Tune(n));
+            }
             Cmd::PickFolder => drop(std::thread::spawn(move || {
                 if let Some(f) = pick(true) {
                     b.say(Ev::Folder(f));
@@ -368,6 +393,12 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
                 }
             })),
             Cmd::SaveStats(s) => save("stats.json", &*s),
+            Cmd::Account => drop(rt.spawn(async move {
+                match b.account().await {
+                    Ok(a) => b.say(Ev::Account(a)),
+                    Err(e) => b.trouble("Reading your account", e),
+                }
+            })),
             Cmd::Friends => drop(rt.spawn(async move {
                 match b.friends().await {
                     Ok(f) => b.say(Ev::Friends(f)),
@@ -1183,7 +1214,11 @@ fn attr_cover(a: &ListAttributes) -> String {
 
 /// Picture addresses on Spotify's usual server are kept as just their id.
 fn short(url: &str) -> String {
-    url.strip_prefix("https://i.scdn.co/image/").unwrap_or(url).to_owned()
+    // other people's playlists come as an address inside Spotify: one picture, or four that make one
+    if let Some(four) = url.strip_prefix("spotify:mosaic:") {
+        return format!("https://mosaic.scdn.co/640/{}", four.replace(':', ""));
+    }
+    ["https://i.scdn.co/image/", "spotify:image:"].iter().find_map(|p| url.strip_prefix(p)).unwrap_or(url).to_owned()
 }
 
 /// A playlist without its own picture shows its first four covers.
@@ -1563,6 +1598,14 @@ mod tests {
     }
 
     #[test]
+    fn covers_are_read_in_every_form() {
+        assert_eq!(short("https://i.scdn.co/image/ab67"), "ab67");
+        assert_eq!(short("spotify:image:ab67"), "ab67");
+        assert_eq!(short("spotify:mosaic:a1:b2:c3:d4"), "https://mosaic.scdn.co/640/a1b2c3d4");
+        assert_eq!(short(""), "");
+    }
+
+    #[test]
     fn descriptions_lose_their_markup() {
         assert_eq!(plain("a <a href=\"x\">b</a> &amp; c"), "a b & c");
     }
@@ -1604,11 +1647,12 @@ mod tests {
         let mut album = String::new();
         for q in ["hello", "daft punk", "zzqqxxyy"] {
             send(Cmd::Search(q.into()));
-            let mut quick = true; // the quick answer comes first
+            let (t, mut steps) = (std::time::Instant::now(), 0); // songs, then their artists' pictures, then the rest
             wait("search", 12, &mut |e| match e {
                 Ev::Found(_, f) => {
-                    if std::mem::take(&mut quick) {
-                        println!("  first {} songs", f.tracks.len());
+                    steps += 1;
+                    if f.people.is_empty() && !f.tracks.is_empty() && steps < 3 {
+                        println!("  {} ms: {} songs, {} artists", t.elapsed().as_millis(), f.tracks.len(), f.artists.len());
                         return None;
                     }
                     album = f.albums.first().map_or(album.clone(), |a| a.uri.clone());
@@ -1652,6 +1696,13 @@ mod tests {
         wait("credits", 12, &mut |e| if let Ev::Credits(_, c) = e { Some(format!("{} people, {} with a page, most jobs {}", c.len(), c.iter().filter(|c| !c.uri.is_empty()).count(), c.iter().map(|c| c.roles.matches('•').count() + 1).max().unwrap_or(0))) } else { None });
         send(Cmd::Open(songs[0].artists[0].uri.clone()));
         wait("artist", 12, &mut |e| if let Ev::Page(Page::Artist(a)) = e { Some(format!("{} listeners, verified {}, header {}, bio {}", a.listeners, a.verified, !a.header.is_empty(), a.bio.len())) } else { None });
+        send(Cmd::Account);
+        wait("account", 12, &mut |e| if let Ev::Account(a) = e { Some(format!("plan {}, country {}, mail {:?}, language {}, following {}", !a.plan.is_empty(), !a.country.is_empty(), a.mail_ok, !a.language.is_empty(), a.following > 0)) } else { None });
+        let friend = std::cell::RefCell::new(String::new());
+        send(Cmd::Friends);
+        wait("who", 15, &mut |e| if let Ev::Friends(f) = e { *friend.borrow_mut() = f.first().map_or(String::new(), |f| f.uri.clone()); Some(f.len().to_string()) } else { None });
+        send(Cmd::Open(friend.borrow().clone()));
+        wait("someone's profile", 12, &mut |e| if let Ev::Page(Page::Artist(a)) = e { let c: Vec<_> = a.shelves.iter().flat_map(|s| &s.cards).collect(); Some(format!("followed {:?}, {} cards, {} with a cover, odd {}", a.followed, c.len(), c.iter().filter(|c| !c.cover.is_empty()).count(), c.iter().filter(|c| c.cover.starts_with("spotify:")).count())) } else { None });
         send(Cmd::Friends);
         wait("friends", 15, &mut |e| if let Ev::Friends(f) = e { Some(format!("{}, {} live, {} with recent artists", f.len(), f.iter().filter(|f| f.song.is_some()).count(), f.iter().filter(|f| !f.recent.is_empty()).count())) } else { None });
         send(Cmd::More(songs[0].uri.clone(), songs.iter().take(5).map(|t| t.uri.clone()).collect()));

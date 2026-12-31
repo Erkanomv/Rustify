@@ -27,6 +27,8 @@ pub enum Status {
 pub enum Do {
     Play(String, u32),
     Queue(String),
+    /// A file from this PC follows, which Soloist can't play: the song is over that much early, so both can blend.
+    Leave,
     Pause,
     Resume,
     Seek(u32),
@@ -90,6 +92,8 @@ struct Rules {
     plain: Option<Instant>,
     /// How long songs blend, in milliseconds: the next one starts that much early.
     fade: u32,
+    /// This song is called over early, see `Do::Leave`.
+    leave: bool,
     /// Its queue has been seen once, so whatever is new from now on was added by somebody.
     seen: bool,
 }
@@ -113,6 +117,7 @@ impl Rules {
     }
 
     fn wish(&mut self, d: Do, now: Instant) -> Vec<Value> {
+        self.leave = matches!(d, Do::Leave) || self.leave && !matches!(d, Do::Play(..) | Do::Queue(_));
         match d {
             Do::Play(uri, ms) => {
                 let mut out = vec![];
@@ -168,7 +173,7 @@ impl Rules {
                 vec![cmd("play")]
             }
             Do::Seek(ms) => vec![json!({"type": "command", "command": "seek", "position_ms": ms})],
-            Do::Forget | Do::Tune(_) => vec![],
+            Do::Forget | Do::Tune(_) | Do::Leave => vec![],
             Do::Volume(v) => vec![json!({"type": "command", "command": "set_volume", "volume": (v.clamp(0.0, 1.0) * 100.0).round() as u32})],
         }
     }
@@ -343,6 +348,12 @@ impl Rules {
         {
             self.len = ms as u32;
         }
+    }
+
+    /// How long until a file has to start blending in.
+    fn due(&self, now: Instant) -> Option<Duration> {
+        let on = self.leave && self.fade > 0 && self.playing && self.waiting.is_none() && self.odd.is_none() && self.len > 0;
+        on.then(|| Duration::from_millis(self.len.saturating_sub(self.pos(now)).saturating_sub(self.fade) as u64))
     }
 
     fn busy(&self) -> bool {
@@ -622,6 +633,11 @@ async fn session(rx: &mut mpsc::UnboundedReceiver<Do>, say: &impl Fn(Ev), volume
                 ev.into_iter().for_each(say);
                 out
             }
+            _ = tokio::time::sleep(r.due(Instant::now()).unwrap_or_default()), if r.due(Instant::now()).is_some() => {
+                r.leave = false;
+                say(Ev::Ended(r.cur.clone()));
+                continue
+            }
             _ = tick.tick(), if r.busy() => {
                 r.tick(Instant::now()).into_iter().for_each(say);
                 continue
@@ -672,6 +688,18 @@ mod tests {
         let on = blended("a=1\naudio.crossfade_migrated_to_ps=true\nb=2\n", 5).unwrap();
         assert_eq!(on, "a=1\nb=2\naudio.crossfade_v2=true\naudio.crossfade.time_v2=5000\n");
         assert_eq!(blended(&on, 0).unwrap(), "a=1\nb=2\naudio.crossfade_v2=false\naudio.crossfade.time_v2=0\n");
+    }
+
+    #[test]
+    fn a_file_that_follows_starts_early_enough_to_blend() {
+        let (mut r, t) = (Rules { fade: 5000, ..Default::default() }, Instant::now());
+        started(&mut r, "a", t);
+        assert_eq!(r.due(t), None);
+        r.wish(Do::Leave, t);
+        assert_eq!(r.due(t + after(80)), Some(after(15)));
+        assert_eq!(r.due(t + after(97)), Some(after(0)));
+        r.wish(Do::Play("b".into(), 0), t);
+        assert_eq!(r.due(t + after(80)), None);
     }
 
     #[test]
