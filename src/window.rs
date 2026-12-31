@@ -41,6 +41,8 @@ struct State {
     high: u16,
     title: String,
     before_full: Option<(WINDOW_STYLE, RECT)>,
+    /// The big window's place, and whether it was maximised.
+    before_mini: Option<(RECT, bool)>,
 }
 
 thread_local!(static S: RefCell<Option<State>> = const { RefCell::new(None) });
@@ -118,6 +120,11 @@ impl State {
             if i.keys.contains(&Key::Esc) {
                 app.lib_find = Field::default();
             }
+        } else if app.list_find.focus {
+            app.list_find.edit(i, paste, copy);
+            if i.keys.contains(&Key::Esc) {
+                app.list_find = Field::default();
+            }
         } else if app.box_a.focus || app.box_b.focus {
             let f = if app.box_a.focus { &mut app.box_a } else { &mut app.box_b };
             f.edit(i, paste, copy);
@@ -143,6 +150,10 @@ impl State {
                     app.unfocus();
                     (app.field.focus, app.drop_open) = (true, true);
                     (app.field.anchor, app.field.caret) = (0, app.field.text.len());
+                }
+                Key::Char('F') if matches!(app.route(), Route::Page(u) if !u.contains(":artist:") && !u.contains(":album:") && !u.contains(":user:")) => {
+                    app.unfocus();
+                    app.list_find.focus = true;
                 }
                 Key::Char('+') => app.acts.push(Act::Zoom(app.set.zoom + 0.05)),
                 Key::Char('-') => app.acts.push(Act::Zoom(app.set.zoom - 0.05)),
@@ -172,6 +183,7 @@ pub fn shot(args: &[String]) -> Result<()> {
     (st.ui.i.x, st.ui.i.y, st.ui.i.inside) = (x, y, x >= 0.0);
     let view = opt("--view", "playlist");
     let scroll: f32 = opt("--scroll", "0").parse().unwrap_or(0.0);
+    let beside: f32 = opt("--beside", "0").parse().unwrap_or(0.0);
     for n in 0..70 {
         std::thread::sleep(Duration::from_millis(if real { 200 } else { 4 })); // real pages come over the network
         match n {
@@ -182,6 +194,7 @@ pub fn shot(args: &[String]) -> Result<()> {
                     "playlist" => acts.push(u("playlist:demo0")),
                     "album" => acts.push(u("album:demo2")),
                     "artist" => acts.push(u("artist:demo1")),
+                    "week" => acts.push(Act::Go(Route::Stats(Some(crate::stats::monday(crate::stats::today()) - 7)))),
                     "liked" => acts.push(Act::Go(Route::Page(LIKED.into()))),
                     "setup" => {
                         acts.push(Act::Go(Route::Setup));
@@ -191,6 +204,7 @@ pub fn shot(args: &[String]) -> Result<()> {
                             _ => Status::Working("Starting the player"),
                         };
                     }
+                    "stats" => acts.push(Act::Go(Route::Stats(None))),
                     "browse" => acts.push(Act::Go(Route::Browse)),
                     "settings" => {
                         if !real {
@@ -210,6 +224,7 @@ pub fn shot(args: &[String]) -> Result<()> {
                     "search" => acts.push(Act::Go(Route::Search(opt("--find", "ar")))),
                     "lyrics" => acts.push(Act::Go(Route::Lyrics)),
                     "full" => st.app.full = true,
+                    "mini" => st.app.mini = true,
                     "login" => (st.app.demo, st.app.need_login) = (false, true),
                     "drop" => {
                         st.app.field.set("ar");
@@ -224,7 +239,13 @@ pub fn shot(args: &[String]) -> Result<()> {
                 }
             }
             25 if !real => st.app.acts.push(Act::Seek(74_000)),
-            45 => st.ui.i.right = opt("--menu", "") == "yes",
+            45 => match opt("--menu", "").as_str() {
+                "yes" => st.ui.i.right = true,
+                "click" => (st.ui.i.pressed, st.ui.i.released) = (true, true),
+                _ => {}
+            },
+            n if n.to_string() == opt("--next", "") => st.app.acts.push(Act::Next), // to see one song give way to the next
+            31 if beside > 0.0 => st.ui.scroll_to(crate::ui::id("now"), beside),
             30 if scroll > 0.0 => {
                 let k = id(("main", st.app.here));
                 st.ui.scroll_to(k, scroll);
@@ -263,6 +284,7 @@ fn state(g: Gfx, demo: bool, wake: impl Fn() + Send + Sync + Clone + 'static) ->
         high: 0,
         title: String::new(),
         before_full: None,
+        before_mini: None,
     }
 }
 
@@ -427,6 +449,7 @@ unsafe fn tick(hwnd: HWND) -> Result<()> {
                     });
                 }
                 Act::Full => full(hwnd),
+                Act::Mini => mini(hwnd),
                 Act::Restart => {
                     if let Ok(exe) = std::env::current_exe()
                         && std::process::Command::new(exe).arg("--restart").spawn().is_ok()
@@ -491,6 +514,54 @@ unsafe fn full(hwnd: HWND) {
     }
 }
 
+/// Makes the window the small one that stays on top, or the normal one again.
+unsafe fn mini(hwnd: HWND) {
+    unsafe {
+        if with(|s| s.app.full) == Some(true) {
+            full(hwnd);
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let mut now = RECT::default();
+        if with(|s| s.app.mini) == Some(true) {
+            let _ = GetWindowRect(hwnd, &mut now);
+            let back = with(|s| {
+                (s.app.mini, s.due) = (false, 2);
+                s.app.set.mini = Some([now.left, now.top, now.right - now.left, now.bottom - now.top]);
+                s.app.changed();
+                s.before_mini.take()
+            });
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (style | WS_MAXIMIZEBOX.0) as isize);
+            if let Some((r, big)) = back.flatten() {
+                let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
+                if big {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+            }
+            return;
+        }
+        let big = IsZoomed(hwnd).as_bool();
+        if big {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut m);
+        let _ = GetWindowRect(hwnd, &mut now);
+        let hidden = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid(); // being tested outside every screen
+        let last = with(|s| {
+            (s.app.mini, s.due) = (true, 2);
+            s.before_mini = Some((now, big));
+            let (w, h) = ((300.0 * s.ui.g.scale) as i32, (420.0 * s.ui.g.scale) as i32);
+            (s.app.set.mini, if hidden { [now.left, now.top, w, h] } else { [m.rcWork.right - w - 24, m.rcWork.bottom - h - 24, w, h] })
+        });
+        let Some((last, corner)) = last else { return };
+        // where it was last time, unless that screen is gone
+        let seen = |r: &[i32; 4]| !MonitorFromRect(&RECT { left: r[0], top: r[1], right: r[0] + r[2], bottom: r[1] + r[3] }, MONITOR_DEFAULTTONULL).is_invalid();
+        let r = last.filter(seen).unwrap_or(corner);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !(WS_MAXIMIZEBOX.0 | WS_MAXIMIZE.0)) as isize);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), r[0], r[1], r[2], r[3], SWP_FRAMECHANGED);
+    }
+}
+
 fn xy(l: LPARAM) -> (i32, i32) {
     (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32)
 }
@@ -539,7 +610,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                         (_, true, ..) => HTRIGHT,
                         (_, _, true, _) => HTTOP,
                         (.., true) => HTBOTTOM,
-                        _ if y < 64.0 && !s.hot.iter().any(|r| r.has(x, y)) && s.ui.drag.is_none() => HTCAPTION,
+                        _ if (y < 64.0 || s.app.mini) && !s.hot.iter().any(|r| r.has(x, y)) && s.ui.drag.is_none() => HTCAPTION,
                         _ => HTCLIENT,
                     }
                 });
@@ -548,7 +619,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             WM_NCLBUTTONDOWN => {
                 with(|s| {
                     s.app.menu = None;
-                    (s.app.drop_open, s.app.field.focus, s.app.lib_find.focus) = (false, false, false);
+                    s.app.unfocus();
                     s.due = 1;
                 });
             }
@@ -678,7 +749,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             }
             WM_GETMINMAXINFO => {
                 let k = GetDpiForWindow(hwnd) as f32 / 96.0;
-                (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: (800.0 * k) as i32, y: (600.0 * k) as i32 };
+                let (w, h) = if with(|s| s.app.mini) == Some(true) { (240.0, 240.0) } else { (800.0, 600.0) };
+                (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: (w * k) as i32, y: (h * k) as i32 };
                 return done;
             }
             // while Windows moves the window it runs its own loop, so a timer keeps the picture going
@@ -717,6 +789,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 return done;
             }
             WM_CLOSE | WM_ENDSESSION => {
+                if with(|s| s.app.mini) == Some(true) {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    mini(hwnd); // the big window's place is the one to remember
+                }
                 let mut pl = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
                 let _ = GetWindowPlacement(hwnd, &mut pl);
                 let mut r = RECT::default();
@@ -734,6 +810,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                         s.app.gather();
                         save("settings.json", &s.app.set); // straight to disk: the program ends right after this
                         save("tints.json", &s.app.tints);
+                        save("stats.json", &s.app.stats);
                     }
                 });
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -860,6 +937,7 @@ mod tests {
                 times.push(t.elapsed().as_secs_f32() * 1000.0);
                 st.app.win.clear(); // no real window, no real clipboard
                 st.app.full = n % 500 > 480;
+                st.app.mini = (460..470).contains(&(n % 500));
                 seen.insert(std::mem::discriminant(st.app.route()));
             }
         }

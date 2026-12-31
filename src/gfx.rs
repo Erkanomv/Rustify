@@ -1,6 +1,7 @@
 //! Direct2D drawing. All units are CSS pixels, so the sizes in the views are the ones measured in Spotify.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::mem::ManuallyDrop;
 use windows::Win32::Foundation::{GENERIC_WRITE, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -135,6 +136,9 @@ pub struct Gfx {
     texts: HashMap<(String, u32, W, u32, u8), std::rc::Rc<TextBlock>>,
     pics: HashMap<String, Pic>,
     icons: HashMap<&'static str, Vec<(ID2D1PathGeometry1, f32)>>,
+    /// Colour fades and rounded corners, made once and used again.
+    blends: RefCell<HashMap<Vec<(u32, u32, u32)>, ID2D1LinearGradientBrush>>,
+    corner: RefCell<HashMap<u32, ID2D1GeometryRealization>>,
     shadows: HashMap<(i32, i32, i32, i32), Shadow>,
     shadows_wanted: Vec<(i32, i32, i32, i32)>,
     /// The blurred covers behind the lyrics: only this song's and the last one's.
@@ -203,6 +207,8 @@ impl Gfx {
                 texts: HashMap::new(),
                 pics: HashMap::new(),
                 icons: HashMap::new(),
+                blends: RefCell::default(),
+                corner: RefCell::default(),
                 shadows: HashMap::new(),
                 shadows_wanted: vec![],
                 soft: vec![],
@@ -407,26 +413,34 @@ impl Gfx {
     }
 
     pub fn blend(&self, r: Rect, radius: f32, from: (f32, f32), to: (f32, f32), stops: &[(f32, Color)]) {
+        let mut ready = self.blends.borrow_mut();
+        if ready.len() > 64 {
+            ready.clear();
+        }
+        let key = stops.iter().map(|(p, c)| (p.to_bits(), c.0, c.1.to_bits())).collect();
+        let b = match ready.entry(key) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => match self.make_blend(stops) {
+                Ok(b) => e.insert(b),
+                Err(_) => return,
+            },
+        };
+        unsafe {
+            b.SetStartPoint(Vector2 { X: from.0, Y: from.1 });
+            b.SetEndPoint(Vector2 { X: to.0, Y: to.1 });
+            if radius > 0.0 {
+                self.ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius }, &*b);
+            } else {
+                self.ctx.FillRectangle(&r.d2d(), &*b);
+            }
+        }
+    }
+
+    fn make_blend(&self, stops: &[(f32, Color)]) -> Result<ID2D1LinearGradientBrush> {
         let stops: Vec<_> = stops.iter().map(|(p, c)| D2D1_GRADIENT_STOP { position: *p, color: c.d2d() }).collect();
         unsafe {
-            let Ok(col) = self.ctx.CreateGradientStopCollection(
-                &stops,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_BUFFER_PRECISION_16BPC_FLOAT,
-                D2D1_EXTEND_MODE_CLAMP,
-                D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED,
-            ) else {
-                return;
-            };
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: from.0, Y: from.1 }, endPoint: Vector2 { X: to.0, Y: to.1 } };
-            if let Ok(b) = self.ctx.CreateLinearGradientBrush(&props, None, &col) {
-                if radius > 0.0 {
-                    self.ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius }, &b);
-                } else {
-                    self.ctx.FillRectangle(&r.d2d(), &b);
-                }
-            }
+            let col = self.ctx.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_16BPC_FLOAT, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED)?;
+            self.ctx.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default(), None, &col)
         }
     }
 
@@ -481,25 +495,37 @@ impl Gfx {
 
     /// Paints over a panel's four corners from outside, so whatever scrolled under them looks rounded.
     pub fn corners(&self, r: Rect, radius: f32, c: Color) {
+        let mut ready = self.corner.borrow_mut();
+        let shape = match ready.entry(radius.to_bits()) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => match self.make_corner(radius) {
+                Ok(s) => e.insert(s),
+                Err(_) => return,
+            },
+        };
         unsafe {
-            let Ok(path) = self.factory.CreatePathGeometry() else { return };
-            let Ok(sink) = path.Open() else { return };
-            let p = |x: f32, y: f32| Vector2 { X: x, Y: y };
-            let q = radius;
-            for (x, y, dx, dy, dir) in [
-                (r.x, r.y, 1.0, 1.0, D2D1_SWEEP_DIRECTION_CLOCKWISE),
-                (r.right(), r.y, -1.0, 1.0, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE),
-                (r.right(), r.bottom(), -1.0, -1.0, D2D1_SWEEP_DIRECTION_CLOCKWISE),
-                (r.x, r.bottom(), 1.0, -1.0, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE),
-            ] {
-                sink.BeginFigure(p(x, y), D2D1_FIGURE_BEGIN_FILLED);
-                sink.AddLine(p(x, y + dy * q));
-                sink.AddArc(&D2D1_ARC_SEGMENT { point: p(x + dx * q, y), size: D2D_SIZE_F { width: q, height: q }, rotationAngle: 0.0, sweepDirection: dir, arcSize: D2D1_ARC_SIZE_SMALL });
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let Ok(ctx) = self.ctx.cast::<ID2D1DeviceContext1>() else { return };
+            let mut old = Matrix3x2::default();
+            ctx.GetTransform(&mut old);
+            for (x, y, dx, dy) in [(r.x, r.y, 1.0, 1.0), (r.right(), r.y, -1.0, 1.0), (r.right(), r.bottom(), -1.0, -1.0), (r.x, r.bottom(), 1.0, -1.0)] {
+                ctx.SetTransform(&Matrix3x2 { M11: dx, M12: 0.0, M21: 0.0, M22: dy, M31: x, M32: y });
+                ctx.DrawGeometryRealization(&*shape, self.paint(c));
             }
-            if sink.Close().is_ok() {
-                self.ctx.FillGeometry(&path, self.paint(c), None);
-            }
+            ctx.SetTransform(&old);
+        }
+    }
+
+    /// What's outside a rounded top left corner, ready to be drawn over and over.
+    fn make_corner(&self, q: f32) -> Result<ID2D1GeometryRealization> {
+        unsafe {
+            let path = self.factory.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            sink.BeginFigure(Vector2 { X: 0.0, Y: 0.0 }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(Vector2 { X: 0.0, Y: q });
+            sink.AddArc(&D2D1_ARC_SEGMENT { point: Vector2 { X: q, Y: 0.0 }, size: D2D_SIZE_F { width: q, height: q }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: D2D1_ARC_SIZE_SMALL });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            self.ctx.cast::<ID2D1DeviceContext1>()?.CreateFilledGeometryRealization(&path, 0.05)
         }
     }
 

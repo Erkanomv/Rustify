@@ -138,28 +138,60 @@ impl Back {
         let of = |k: &str, round: bool| {
             list(&v[k]).map(|p| Card { uri: text(&p["uri"]), title: text(&p["name"]), sub: if round { "Artist".into() } else { format!("By {}", text(&p["owner_name"])) }, cover: short(p["image_url"].as_str().unwrap_or_default()), round }).filter(|c| opens(&c.uri)).collect::<Vec<_>>()
         };
-        let mut shelves = vec![Shelf { title: "Public playlists".into(), cards: of("public_playlists", false) }, Shelf { title: "Recently played artists".into(), cards: of("recently_played_artists", true) }];
+        let mut shelves = vec![Shelf { title: "Public playlists".into(), cards: of("public_playlists", false) }, Shelf { title: RECENT_ARTISTS.into(), cards: of("recently_played_artists", true) }];
         shelves.retain(|s| !s.cards.is_empty());
         Ok(Page::Artist(Artist { uri: uri.into(), name: text(&v["name"]), cover: short(v["image_url"].as_str().unwrap_or_default()), shelves, followers: v["followers_count"].as_u64().unwrap_or(0), label: "Profile".into(), ..Default::default() }))
     }
 
     /// Who is on a song, as (name, role).
-    pub(super) async fn credits(&self, uri: &str) -> Res<Vec<(String, String)>> {
-        use meta::artist_with_role::ArtistRole as R;
-        let t = self.batch::<meta::Track>(ExtensionKind::TRACK_V4, &[uri.to_owned()]).await?.remove(uri).ok_or("no such song")?;
-        let role = |r: R| match r {
-            R::ARTIST_ROLE_FEATURED_ARTIST => "Featured artist",
-            R::ARTIST_ROLE_REMIXER => "Remixer",
-            R::ARTIST_ROLE_ACTOR => "Actor",
-            R::ARTIST_ROLE_COMPOSER => "Composer",
-            R::ARTIST_ROLE_CONDUCTOR => "Conductor",
-            R::ARTIST_ROLE_ORCHESTRA => "Orchestra",
-            _ => "Main artist",
-        };
-        let mut out: Vec<(String, String)> = t.artist_with_role.iter().map(|a| (a.artist_name().to_owned(), role(a.role()).to_owned())).collect();
-        if !t.album.label().is_empty() {
-            out.push((t.album.label().to_owned(), "Label".into()));
+    pub(super) async fn credits(&self, uri: &str) -> Res<Vec<Credit>> {
+        let id = uri.rsplit(':').next().unwrap_or_default();
+        let mut c = read_credits(&self.get(&format!("/track-credits-view/v0/experimental/{id}/credits")).await?);
+        if c.is_empty() {
+            let t = self.tracks(&[uri.to_owned()]).await?;
+            c = t.iter().flat_map(|t| &t.artists).map(|a| Credit { name: a.name.clone(), roles: "Main Artist".into(), uri: a.uri.clone() }).collect();
         }
+        Ok(c)
+    }
+
+    /// What an artist's page tells about them. Nothing of it is needed, so nothing of it can fail.
+    pub(super) async fn about(&self, uri: &str) -> Artist {
+        let id = uri.rsplit(':').next().unwrap_or_default();
+        let (a, b) = (format!("/creatorabout/v0/artist-insights/{id}"), format!("/artist-identity-view/v2/profile/{id}?fields=name,biography,avatar,verified"));
+        let (a, b) = tokio::join!(self.get(&a), self.get(&b));
+        let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
+        let header = a["headerImage"]["uri"].as_str().unwrap_or_default();
+        Artist {
+            listeners: a["monthlyListeners"].as_u64().unwrap_or(0),
+            followers: a["followerCount"].as_u64().unwrap_or(0),
+            verified: b["isVerified"].as_bool().unwrap_or(false),
+            header: header.strip_prefix("spotify:image:").map_or(header.to_owned(), |h| format!("https://i.scdn.co/image/{h}")),
+            ..Default::default()
+        }
+    }
+
+    /// The people the account follows. Those who share what they play come first; for the others their profile has to do.
+    pub(super) async fn friends(&self) -> Res<Vec<Friend>> {
+        let me = self.session()?.username();
+        let following = format!("/user-profile-view/v3/profile/{me}/following");
+        let (live, all) = tokio::join!(self.get("/presence-view/v1/buddylist"), self.get(&following));
+        let mut out = read_friends(&live.unwrap_or_default());
+        let mut others: Vec<Friend> = list(&all?["profiles"])
+            .filter(|p| text(&p["uri"]).starts_with("spotify:user:") && !out.iter().any(|f| f.uri == text(&p["uri"])))
+            .map(|p| Friend { uri: text(&p["uri"]), name: text(&p["name"]), pic: short(p["image_url"].as_str().unwrap_or_default()), ..Default::default() })
+            .take(30)
+            .collect();
+        for some in others.chunks_mut(6) {
+            futures_util::future::join_all(some.iter_mut().map(|f| async {
+                if let Ok(Page::Artist(a)) = self.profile(&f.uri).await {
+                    let names: Vec<_> = a.shelves.iter().filter(|s| s.title == RECENT_ARTISTS).flat_map(|s| &s.cards).take(3).map(|c| c.title.clone()).collect();
+                    f.recent = names.join(", ");
+                }
+            }))
+            .await;
+        }
+        others.sort_by_key(|f| f.recent.is_empty());
+        out.extend(others);
         Ok(out)
     }
 
@@ -203,6 +235,18 @@ impl Back {
         let u = pl::UpdateListAttributes { new_attributes: MessageField::some(state), ..Default::default() };
         let op = pl::Op { kind: Some(EnumOrUnknown::new(pl::op::Kind::UPDATE_LIST_ATTRIBUTES)), update_list_attributes: MessageField::some(u), ..Default::default() };
         self.change(&path, l.revision, vec![op]).await
+    }
+
+    /// Whether the profile shows a playlist is kept with the account's list of playlists, not with the playlist.
+    pub(super) async fn public(&self, uri: &str, on: bool) -> Res<()> {
+        let s = self.session()?;
+        let root = SelectedListContent::parse_from_bytes(&s.spclient().get_rootlist(0, Some(1000)).await?)?;
+        let at = root.contents.items.iter().position(|i| i.uri() == uri).ok_or("it's not in the library")?;
+        let values = pl::ItemAttributes { public: Some(on), ..Default::default() };
+        let state = pl::ItemAttributesPartialState { values: MessageField::some(values), ..Default::default() };
+        let u = pl::UpdateItemAttributes { index: Some(at as i32), new_attributes: MessageField::some(state), ..Default::default() };
+        let op = pl::Op { kind: Some(EnumOrUnknown::new(pl::op::Kind::UPDATE_ITEM_ATTRIBUTES)), update_item_attributes: MessageField::some(u), ..Default::default() };
+        self.change(&format!("/playlist/v2/user/{}/rootlist/changes", s.username()), root.revision, vec![op]).await
     }
 
     pub(super) async fn create(&self, name: &str, songs: &[String]) -> Res<String> {
@@ -307,10 +351,69 @@ impl Back {
     }
 }
 
+const RECENT_ARTISTS: &str = "Recently played artists";
+
+/// Everyone once, with all their jobs: "Main Artist • Composer".
+fn read_credits(v: &Value) -> Vec<Credit> {
+    let mut out: Vec<Credit> = vec![];
+    for (group, a) in list(&v["roleCredits"]).flat_map(|r| list(&r["artists"]).map(move |a| (&r["roleTitle"], a))) {
+        let (name, uri) = (text(&a["name"]), text(&a["uri"]));
+        if name.is_empty() {
+            continue;
+        }
+        let i = out.iter().position(|c| c.name == name).unwrap_or_else(|| {
+            out.push(Credit { name, ..Default::default() });
+            out.len() - 1
+        });
+        let c = &mut out[i];
+        if uri.starts_with("spotify:artist:") {
+            c.uri = uri;
+        }
+        // some only say which group they belong to, like "Writers"
+        let bare = list(&a["subroles"]).next().is_none();
+        for role in list(&a["subroles"]).chain(bare.then_some(group)) {
+            let role = text(role).trim_end_matches(if bare { "s" } else { "" }).split_whitespace().map(|w| w.chars().take(1).flat_map(char::to_uppercase).chain(w.chars().skip(1)).collect::<String>()).collect::<Vec<_>>().join(" ");
+            if !role.is_empty() && !c.roles.split(" • ").any(|r| r == role) {
+                c.roles += if c.roles.is_empty() { "" } else { " • " };
+                c.roles += &role;
+            }
+        }
+    }
+    out
+}
+
+fn read_friends(v: &Value) -> Vec<Friend> {
+    let named = |v: &Value| Named { name: text(&v["name"]), uri: text(&v["uri"]) };
+    let mut out: Vec<Friend> = list(&v["friends"])
+        .map(|f| {
+            let (u, t) = (&f["user"], &f["track"]);
+            let song = (!text(&t["name"]).is_empty()).then(|| (named(t), text(&t["artist"]["name"]), named(&t["context"])));
+            Friend { uri: text(&u["uri"]), name: text(&u["name"]), pic: short(u["imageUrl"].as_str().unwrap_or_default()), song, at: f["timestamp"].as_i64().unwrap_or(0) / 1000, recent: String::new() }
+        })
+        .filter(|f| !f.name.is_empty())
+        .collect();
+    out.sort_by_key(|f| -f.at);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn credits_and_friends_are_read() {
+        let who = |n: &str, u: &str, r: &[&str]| serde_json::json!({"name": n, "uri": u, "subroles": r});
+        let v = serde_json::json!({"roleCredits": [
+            {"roleTitle": "Performers", "artists": [who("Ann", "spotify:artist:1", &["main artist", "élan vocal"])]},
+            {"roleTitle": "Writers", "artists": [who("Ann", "", &["composer"]), who("Bo", "", &["composer", "lyricist", "composer"]), who("Cy", "", &[])]}]});
+        let c: Vec<_> = read_credits(&v).into_iter().map(|c| (c.name, c.roles, c.uri)).collect();
+        assert_eq!(c, [("Ann".into(), "Main Artist • Élan Vocal • Composer".into(), "spotify:artist:1".into()), ("Bo".into(), "Composer • Lyricist".into(), String::new()), ("Cy".into(), "Writer".into(), String::new())]);
+        let f = |n: &str, at: i64| serde_json::json!({"timestamp": at, "user": {"name": n, "uri": "spotify:user:x"}, "track": {"name": "Song", "uri": "spotify:track:1", "artist": {"name": "Ann"}, "context": {"name": "Mix", "uri": "spotify:playlist:1"}}});
+        let f = read_friends(&serde_json::json!({"friends": [f("Early", 1000), f("Late", 9000)]}));
+        assert_eq!((f.len(), f[0].name.as_str(), f[0].at, f[0].song.as_ref().unwrap().2.name.as_str()), (2, "Late", 9, "Mix"));
+        assert!(read_friends(&Value::Null).is_empty() && read_credits(&Value::Null).is_empty());
+    }
 
     #[test]
     fn jam_links_are_understood() {

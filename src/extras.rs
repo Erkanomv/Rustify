@@ -43,7 +43,9 @@ impl Extras {
     pub fn apply(&self, p: &mut Page) {
         let tracks = match p {
             Page::Artist(a) => {
-                a.header = self.header.clone();
+                if a.header.is_empty() {
+                    a.header = self.header.clone();
+                }
                 &mut a.top
             }
             Page::List(l) => &mut l.tracks,
@@ -61,8 +63,9 @@ fn title(s: &str) -> String {
     format!("~{}", crate::words::norm(s))
 }
 
-pub async fn fetch(http: &reqwest::Client, id: &str) -> Extras {
-    let (plays, header) = tokio::join!(plays(http, id), header(http, id));
+/// `bare` when Spotify has no wide picture itself.
+pub async fn fetch(http: &reqwest::Client, id: &str, bare: bool) -> Extras {
+    let (plays, header) = tokio::join!(plays(http, id), async { if bare { header(http, id).await } else { Ok(String::new()) } });
     // an artist nobody lists is remembered as well, so it isn't asked for every time
     let x = Extras { at: crate::app::unix_now(), header: header.unwrap_or_default(), plays: plays.unwrap_or_default() };
     let (name, copy) = (file(id), x.clone());

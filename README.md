@@ -12,8 +12,9 @@ Rustify plays your Spotify library and draws its window itself with Direct2D, so
 | | CPU, share of one core | Memory |
 |---|---|---|
 | Nothing playing | 0% | 54 MB |
-| Playing | 2% | 60 MB |
-| Lyrics, word by word | 19% | 61 MB |
+| Playing | 4% | 60 MB |
+| Lyrics, word by word | 20% | 61 MB |
+| Mini player | under 1% | 63 MB |
 
 <sub>Measured on one PC with the built-in demo. Soloist, the player that makes the sound, comes on top.</sub>
 
@@ -22,7 +23,7 @@ Rustify plays your Spotify library and draws its window itself with Direct2D, so
 | | |
 |---|---|
 | ![Home](docs/home.jpg) | ![An artist page](docs/artist.jpg) |
-| **Home** with your playlists and what Spotify suggests | **Artists** with play counts and wide pictures |
+| **Home** with your playlists and what Spotify suggests | **Artists** with play counts, monthly listeners and wide pictures |
 | ![Search](docs/search.jpg) | ![Settings](docs/settings.jpg) |
 | **Search** for songs, artists, albums and playlists | **Settings** with an equalizer you draw, and your own files |
 
@@ -39,8 +40,12 @@ Coming from the Spotify app? **Settings > Import from the Spotify app** brings o
 ## What it does
 
 - **Library:** pins, sorting, your own order by dragging, and list, compact or grid view
-- **Playlists:** make, rename and delete them, and add or remove songs
+- **Playlists:** make, rename and delete them, add or remove songs, search inside them and sort them
 - **Lyrics:** a full page that fills in word by word where the timing is known
+- **Beside the song:** a lyrics preview, the artist, the credits and what plays next
+- **Mini player:** a small window that stays on top
+- **Listening stats:** minutes, top songs and top artists for each week, counted on your PC
+- **Friend activity:** what the people you follow play, if Spotify passes it on
 - **Sound:** a six-band equalizer with presets, volume levelling and crossfade
 - **Local files:** music from your PC, also inside your playlists
 - **Jam:** start one and share its Spotify link, or join a friend's
@@ -48,7 +53,7 @@ Coming from the Spotify app? **Settings > Import from the Spotify app** brings o
 
 Crossfade and joining a Jam are new and hardly tested.
 
-**Not included:** podcasts, music videos, playing on other devices, friend activity, lossless audio and playlist folders.
+**Not included:** podcasts, music videos, playing on other devices, lossless audio and playlist folders.
 
 ## Keys
 
@@ -70,6 +75,6 @@ Install [Rust](https://rustup.rs) with the Visual Studio C++ tools, then run `bu
 
 - Rustify isn't made by or affiliated with Spotify. Covers and artist pictures in the screenshots belong to their owners.
 - The sound comes from Spotify's official Soloist, which Rustify downloads from Spotify during setup and keeps up to date. Your library, search and lyrics come through [librespot](https://github.com/librespot-org/librespot), an unofficial library. Spotify doesn't approve it, so using it carries some risk for your account.
-- Everything Rustify keeps (login, Soloist and its key, pictures, recently played songs) sits in the `data` folder next to `Rustify.exe`. The login is encrypted for your Windows account.
-- Lyrics come from Spotify, [LRCLIB](https://lrclib.net) and NetEase. Play counts come from [kworb.net](https://kworb.net), and wide artist pictures from [TheAudioDB](https://www.theaudiodb.com) through [MusicBrainz](https://musicbrainz.org). Those three are asked about the artist you open and learn nothing about your account.
+- Everything Rustify keeps (login, Soloist and its key, pictures, recently played songs, listening stats) sits in the `data` folder next to `Rustify.exe`. The login is encrypted for your Windows account.
+- Lyrics come from Spotify, [LRCLIB](https://lrclib.net) and NetEase. Play counts come from [kworb.net](https://kworb.net), and artist pictures that Spotify doesn't have from [TheAudioDB](https://www.theaudiodb.com) through [MusicBrainz](https://musicbrainz.org). Those three are asked about the artist you open and learn nothing about your account.
 - The font is [Figtree](https://github.com/erikdkennedy/figtree) (SIL Open Font License, see `assets`).

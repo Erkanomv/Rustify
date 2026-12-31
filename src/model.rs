@@ -90,6 +90,33 @@ pub struct Artist {
     /// A wide picture for the top of the page.
     #[serde(default)]
     pub header: String,
+    /// How many people listen in a month.
+    #[serde(default)]
+    pub listeners: u64,
+    #[serde(default)]
+    pub verified: bool,
+}
+
+/// Someone who worked on a song, with everything they did.
+#[derive(Clone, Default, Debug)]
+pub struct Credit {
+    pub name: String,
+    pub roles: String,
+    /// Empty for people without an artist page.
+    pub uri: String,
+}
+
+/// Someone the account follows, and what they listen to.
+#[derive(Clone, Default, Debug)]
+pub struct Friend {
+    pub uri: String,
+    pub name: String,
+    pub pic: String,
+    /// The song they share live, with its artist and where it plays from.
+    pub song: Option<(Named, String, Named)>,
+    pub at: i64,
+    /// Without one: the artists their profile shows as recently played.
+    pub recent: String,
 }
 
 /// What the Browse page offers.
@@ -142,6 +169,9 @@ pub struct LibItem {
     pub pinned: bool,
     #[serde(default)]
     pub mine: bool,
+    /// Shown on the account's profile.
+    #[serde(default)]
+    pub public: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
@@ -204,6 +234,10 @@ pub struct Settings {
     pub auto_update: bool,
     /// The version whose banner was closed.
     pub skip: String,
+    /// How the songs of single playlists are sorted, see `sorted`.
+    pub sorts: std::collections::HashMap<String, Sort>,
+    /// Where the mini player was last.
+    pub mini: Option<[i32; 4]>,
 }
 
 impl Default for Settings {
@@ -242,7 +276,38 @@ impl Default for Settings {
             cache_mb: 400,
             auto_update: false,
             skip: String::new(),
+            sorts: Default::default(),
+            mini: None,
         }
+    }
+}
+
+/// 0 as the playlist is, 1 title, 2 artist, 3 album, 4 date added, 5 length; and whether it's turned around.
+pub type Sort = (u8, bool);
+
+pub fn sorted(t: &[Arc<Track>], (by, back): Sort) -> Vec<Arc<Track>> {
+    let mut v = t.to_vec();
+    match by {
+        1 => v.sort_by_cached_key(|t| t.title.to_lowercase()),
+        2 => v.sort_by_cached_key(|t| t.artist_line().to_lowercase()),
+        3 => v.sort_by_cached_key(|t| t.album.name.to_lowercase()),
+        4 => v.sort_by_key(|t| -t.added),
+        5 => v.sort_by_key(|t| t.ms),
+        _ => {}
+    }
+    if back {
+        v.reverse();
+    }
+    v
+}
+
+/// What a click on a column's name changes the order to. The title's column goes on to the artists before it's back to normal.
+pub fn next_sort(now: Sort, column: u8) -> Sort {
+    match now {
+        (c, false) if c == column || (c, column) == (2, 1) => (c, true),
+        (1, true) if column == 1 => (2, false),
+        (c, true) if c == column || (c, column) == (2, 1) => (0, false),
+        _ => (column, false),
     }
 }
 
@@ -344,6 +409,21 @@ pub fn sized(id: &str, px: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn songs_are_sorted_and_columns_take_turns() {
+        let t = |title: &str, by: &str, added, ms| Arc::new(Track { title: title.into(), artists: vec![Named { name: by.into(), uri: String::new() }], added, ms, ..Default::default() });
+        let v = [t("b", "Y", 1, 30), t("A", "z", 3, 10), t("c", "x", 2, 20)];
+        let names = |s: Sort| sorted(&v, s).iter().map(|t| t.title.clone()).collect::<String>();
+        assert_eq!(((0..6).map(|n| names((n, false))).collect::<Vec<_>>().join(" "), names((1, true))), ("bAc Abc cbA bAc Acb Acb".into(), "cbA".into()));
+        let (mut s, mut seen) = ((0, false), vec![]);
+        for _ in 0..5 {
+            s = next_sort(s, 1);
+            seen.push(s);
+        }
+        assert_eq!(seen, [(1, false), (1, true), (2, false), (2, true), (0, false)]);
+        assert_eq!((next_sort((5, true), 5), next_sort((1, true), 3)), ((0, false), (3, false)));
+    }
 
     #[test]
     fn entries_move() {

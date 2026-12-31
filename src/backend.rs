@@ -63,7 +63,7 @@ pub enum Cmd {
     /// The user's own Soloist key: get the player running with it.
     SetUp(String),
     ForgetKey,
-    Outside(String),
+    Outside(String, bool),
     Like(String, bool),
     /// Follow, save or remove a playlist, album or artist.
     Keep(String, bool),
@@ -71,8 +71,12 @@ pub enum Cmd {
     TakeFrom(String, String),
     Create(String, Vec<String>),
     Describe(String, String, String),
+    Public(String, bool),
     Radio(String),
-    Credits(String),
+    Friends,
+    SaveStats(Box<crate::stats::Stats>),
+    /// Who made a song; `true` keeps quiet when it doesn't work.
+    Credits(String, bool),
     /// Look for a Jam, start one, or end the one with this id.
     Jam(bool),
     EndJam(String),
@@ -99,7 +103,8 @@ pub enum Ev {
     Ready(String),
     Home(Vec<Shelf>),
     Browse(Vec<Tile>),
-    Credits(String, Vec<(String, String)>),
+    Credits(String, Vec<Credit>),
+    Friends(Vec<Friend>),
     /// Go to this page: it was just made.
     Open(String),
     Jam(Option<Jam>),
@@ -121,7 +126,7 @@ pub enum Ev {
     Advanced(String),
     /// A song picked in Spotify itself plays here now: first its id, then the song.
     Outside(String),
-    Here(Arc<Track>),
+    Here(Arc<Track>, bool),
     /// Somebody else put a song into the shared queue: first its id, then the song.
     Added(String),
     Queued(Arc<Track>),
@@ -275,9 +280,9 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
             }
             Cmd::Login => drop(rt.spawn(b.login())),
             Cmd::ForgetKey => b.player.send(Do::Forget),
-            Cmd::Outside(uri) => drop(rt.spawn(async move {
+            Cmd::Outside(uri, running) => drop(rt.spawn(async move {
                 if let Some(t) = b.tracks(&[uri]).await.ok().and_then(|mut t| t.pop()) {
-                    b.say(Ev::Here(t));
+                    b.say(Ev::Here(t, running));
                 }
             })),
             Cmd::Logout => b.logout(),
@@ -310,6 +315,7 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
             Cmd::AddTo(uri, songs) => drop(rt.spawn(async move { b.edit("Adding to the playlist", &uri, b.add_to(&uri, &songs)).await })),
             Cmd::TakeFrom(uri, song) => drop(rt.spawn(async move { b.edit("Removing the song", &uri, b.take_from(&uri, &song)).await })),
             Cmd::Describe(uri, name, desc) => drop(rt.spawn(async move { b.edit("Renaming the playlist", &uri, b.describe(&uri, &name, &desc)).await })),
+            Cmd::Public(uri, on) => drop(rt.spawn(async move { b.edit("Changing who sees the playlist", &uri, b.public(&uri, on)).await })),
             Cmd::Create(name, songs) => drop(rt.spawn(async move {
                 match b.create(&name, &songs).await {
                     Ok(uri) => {
@@ -326,9 +332,17 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
                     Err(e) => b.trouble("Finding similar music", e),
                 }
             })),
-            Cmd::Credits(uri) => drop(rt.spawn(async move {
+            Cmd::SaveStats(s) => save("stats.json", &*s),
+            Cmd::Friends => drop(rt.spawn(async move {
+                match b.friends().await {
+                    Ok(f) => b.say(Ev::Friends(f)),
+                    Err(e) => note(&format!("friends: {e}")),
+                }
+            })),
+            Cmd::Credits(uri, quiet) => drop(rt.spawn(async move {
                 match b.credits(&uri).await {
                     Ok(c) => b.say(Ev::Credits(uri, c)),
+                    Err(e) if quiet => note(&format!("credits: {e}")),
                     Err(e) => b.trouble("Loading the credits", e),
                 }
             })),
@@ -605,7 +619,7 @@ impl Back {
                 // the page is up; what others know about the artist joins it a moment later
                 if let Some(w) = who.filter(|_| known.is_none_or(|x| x.old())) {
                     drop(turn);
-                    crate::extras::fetch(&self.http, &w).await.apply(&mut p);
+                    crate::extras::fetch(&self.http, &w, !matches!(&p, Page::Artist(a) if !a.header.is_empty())).await.apply(&mut p);
                     block_in_place(|| save(&page_file(&uri), &p));
                     self.say(Ev::Page(p));
                 }
@@ -684,7 +698,7 @@ impl Back {
         let sets = [("Albums", groups(&a.album_group)), ("Singles and EPs", groups(&a.single_group)), ("Compilations", groups(&a.compilation_group))];
         let all: Vec<String> = sets.iter().flat_map(|s| s.1.clone()).collect();
         let related: Vec<String> = a.related.iter().take(12).map(|x| uri_of("artist", x.gid())).collect();
-        let (top, albums, others) = tokio::join!(self.tracks(&top), self.batch::<meta::Album>(ExtensionKind::ALBUM_V4, &all), self.batch::<meta::Artist>(ExtensionKind::ARTIST_V4, &related));
+        let (about, top, albums, others) = tokio::join!(self.about(uri), self.tracks(&top), self.batch::<meta::Album>(ExtensionKind::ALBUM_V4, &all), self.batch::<meta::Artist>(ExtensionKind::ARTIST_V4, &related));
         let (albums, others) = (albums?, others.unwrap_or_default());
         let mut shelves: Vec<Shelf> = sets
             .iter()
@@ -698,7 +712,7 @@ impl Back {
         shelves.push(Shelf { title: "Similar artists".into(), cards: related.iter().filter_map(|u| others.get(u).map(|x| artist_card(u.clone(), x))).collect() });
         shelves.retain(|s| !s.cards.is_empty());
         let c = artist_card(uri.into(), &a);
-        Ok(Page::Artist(Artist { uri: uri.into(), name: c.title, cover: c.cover, bio: a.biography.first().map(|b| plain(b.text())).unwrap_or_default(), top: top.unwrap_or_default(), shelves, label: "Artist".into(), ..Default::default() }))
+        Ok(Page::Artist(Artist { uri: uri.into(), name: c.title, cover: c.cover, bio: a.biography.first().map(|b| plain(b.text())).unwrap_or_default(), top: top.unwrap_or_default(), shelves, label: "Artist".into(), ..about }))
     }
 
     // ---------- the library ----------
@@ -780,7 +794,7 @@ impl Back {
                 {
                     cover = l.cover;
                 }
-                LibItem { uri: i.uri().into(), title: m.attributes.name().into(), kind: Kind::Playlist, owner: names.get(m.owner_username()).cloned().unwrap_or_default(), cover, mine: m.owner_username() == me || m.attributes.collaborative(), ..Default::default() }
+                LibItem { uri: i.uri().into(), title: m.attributes.name().into(), kind: Kind::Playlist, owner: names.get(m.owner_username()).cloned().unwrap_or_default(), cover, mine: m.owner_username() == me || m.attributes.collaborative(), public: i.attributes.public(), ..Default::default() }
             })
             .collect();
         items.extend(artists.iter().filter_map(|u| artists_m.get(u).map(|a| artist_card(u.clone(), a))).map(|c| LibItem { uri: c.uri, title: c.title, kind: Kind::Artist, cover: c.cover, ..Default::default() }));
@@ -1339,6 +1353,12 @@ mod tests {
             send(Cmd::Lyrics(t.clone()));
             wait("lyrics", 12, &mut |e| if let Ev::Lyrics(_, l) = e { Some(format!("{} lines, {} timed word by word", l.len(), l.iter().filter(|x| !x.words.is_empty()).count())) } else { None });
         }
+        send(Cmd::Credits(songs[0].uri.clone(), true));
+        wait("credits", 12, &mut |e| if let Ev::Credits(_, c) = e { Some(format!("{} people, {} with a page, most jobs {}", c.len(), c.iter().filter(|c| !c.uri.is_empty()).count(), c.iter().map(|c| c.roles.matches('•').count() + 1).max().unwrap_or(0))) } else { None });
+        send(Cmd::Open(songs[0].artists[0].uri.clone()));
+        wait("artist", 12, &mut |e| if let Ev::Page(Page::Artist(a)) = e { Some(format!("{} listeners, verified {}, header {}, bio {}", a.listeners, a.verified, !a.header.is_empty(), a.bio.len())) } else { None });
+        send(Cmd::Friends);
+        wait("friends", 15, &mut |e| if let Ev::Friends(f) = e { Some(format!("{}, {} live, {} with recent artists", f.len(), f.iter().filter(|f| f.song.is_some()).count(), f.iter().filter(|f| !f.recent.is_empty()).count())) } else { None });
         send(Cmd::More(songs[0].uri.clone(), songs.iter().take(5).map(|t| t.uri.clone()).collect()));
         wait("similar songs", 12, &mut |e| if let Ev::More(_, t) = e { Some(t.len().to_string()) } else { None });
     }
@@ -1393,6 +1413,10 @@ mod tests {
         wait("take out", &mut |e| mine(&e, &|l| l.tracks.len() == 1 && l.tracks[0].uri == song(1)));
         send(Cmd::Describe(uri.clone(), "Rustify test 2".into(), "x & y".into()));
         wait("rename", &mut |e| mine(&e, &|l| l.title == "Rustify test 2" && l.desc.starts_with('x')));
+        for on in [true, false] {
+            send(Cmd::Public(uri.clone(), on));
+            wait(if on { "public" } else { "private" }, &mut |e| matches!(e, Ev::Library(l) if l.items.iter().any(|i| i.uri == uri && i.public == on)));
+        }
         // an album nobody has saved here, in and out again
         let album = "spotify:album:4LH4d3cOWNNsVw41Gqt2kv";
         for on in [true, false] {

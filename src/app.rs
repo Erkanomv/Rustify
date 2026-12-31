@@ -2,6 +2,7 @@
 use crate::backend::{Cmd, Ev, Jam};
 use crate::sound::{Files, LOCAL, by_title, found, is_gone, is_local};
 use crate::model::*;
+use crate::stats::Stats;
 use crate::ui::{Field, Ui, id, pic_key};
 use crate::player::{Status, Tune};
 use crate::update::{News, Step};
@@ -18,6 +19,8 @@ pub enum Route {
     Shelf(String, usize),
     Lyrics,
     Settings,
+    /// What was listened to in one week, given by its Monday, or in this one.
+    Stats(Option<i32>),
     /// Getting Spotify's player running.
     Setup,
 }
@@ -28,6 +31,8 @@ pub enum Act {
     Back,
     Forward,
     PlayList(String),
+    /// A single song that isn't on any open page.
+    PlayUri(String),
     PlayFrom { tracks: Vec<Arc<Track>>, at: usize, ctx: Named },
     Toggle,
     Next,
@@ -49,6 +54,9 @@ pub enum Act {
     Create(String, Vec<Arc<Track>>),
     Describe(String, String, String),
     Radio(String),
+    /// Shows a playlist on the profile or hides it.
+    Public(String, bool),
+    SortList(String, Sort),
     Open(Sheet),
     Close,
     Jam(bool),
@@ -85,6 +93,7 @@ pub enum Act {
     Right(u8),
     LibOpen,
     Full,
+    Mini,
     Quit,
     Zoom(f32),
     Minimize,
@@ -206,12 +215,21 @@ pub struct App {
     /// How far the lyrics were scrolled away from the song, and when.
     pub look: (f32, Option<Instant>),
     pub turn: Turn,
+    pub swap: Swap,
+    /// How tall everything beside the song turned out last time.
+    pub now_h: f32,
+    pub stats_h: f32,
     /// It opened in this very frame, so the click that opened it doesn't close it.
     pub sheet_new: bool,
     /// The two boxes such a window can have.
     pub box_a: Field,
     pub box_b: Field,
-    pub credits: HashMap<String, Vec<(String, String)>>,
+    pub credits: HashMap<String, Vec<Credit>>,
+    credits_asked: HashSet<String>,
+    pub stats: Stats,
+    /// Nothing until the first answer.
+    pub friends: Option<Vec<Friend>>,
+    friends_asked: Option<Instant>,
     pub jam: Option<Jam>,
     jam_seen: Instant,
     pub news: Option<(News, Step)>,
@@ -228,6 +246,11 @@ pub struct App {
     pub p: Player,
     pub lib_filter: u8,
     pub lib_find: Field,
+    /// The search inside a playlist, and which one it belongs to.
+    pub list_find: Field,
+    list_of: String,
+    /// The open playlist's songs as searched and sorted, and what they were made from.
+    shown: Option<(String, usize, String, Sort, Arc<Vec<Arc<Track>>>)>,
     pub search_tab: u8,
     /// Artist pages showing ten popular songs instead of five.
     pub expanded: HashSet<String>,
@@ -241,6 +264,8 @@ pub struct App {
     pub waiting_login: bool,
     pub maximized: bool,
     pub full: bool,
+    /// The window is the mini player.
+    pub mini: bool,
     pub mute: f32,
     pub demo: bool,
     pub player: Status,
@@ -257,6 +282,15 @@ pub struct App {
     pub win: Vec<Act>,
     /// The playing song's cover file, for Windows' media controls.
     pub art: Option<(String, Vec<u8>)>,
+}
+
+/// One song giving way to the next everywhere else.
+pub struct Swap {
+    pub now: Option<Arc<Track>>,
+    pub old: Option<Arc<Track>>,
+    pub at: Instant,
+    /// How far the names have changed over, from 0 to 1.
+    pub text: f32,
 }
 
 /// One song giving way to the next on the lyrics page.
@@ -296,10 +330,17 @@ impl App {
             settings_h: 0.0,
             look: (0.0, None),
             turn: Turn::default(),
+            swap: Swap { now: None, old: None, at: Instant::now(), text: 1.0 },
+            now_h: 0.0,
+            stats_h: 0.0,
             sheet_new: false,
             box_a: Field::default(),
             box_b: Field::default(),
             credits: HashMap::new(),
+            credits_asked: HashSet::new(),
+            stats: if demo { crate::demo::stats() } else { load("stats.json").unwrap_or_default() },
+            friends: None,
+            friends_asked: None,
             jam: None,
             jam_seen: Instant::now(),
             news: None,
@@ -327,6 +368,9 @@ impl App {
             },
             lib_filter: 0,
             lib_find: Field::default(),
+            list_find: Field::default(),
+            list_of: String::new(),
+            shown: None,
             search_tab: 0,
             expanded: HashSet::new(),
             pics_asked: HashSet::new(),
@@ -338,6 +382,7 @@ impl App {
             waiting_login: false,
             maximized: false,
             full: false,
+            mini: false,
             mute: 0.0,
             demo,
             player: Status::Working("Starting the player"),
@@ -419,6 +464,7 @@ impl App {
             Ev::Home(h) => self.home = h,
             Ev::Browse(t) => self.tiles = t,
             Ev::Credits(uri, c) => drop(self.credits.insert(uri, c)),
+            Ev::Friends(f) => self.friends = Some(f),
             Ev::Open(uri) => self.acts.push(Act::Go(Route::Page(uri))),
             Ev::Jam(j) => self.jam = j,
             Ev::Update(n, step) => {
@@ -495,7 +541,7 @@ impl App {
                 {
                     i.cover = l.cover.clone();
                 }
-                self.own = None;
+                (self.own, self.shown) = (None, None);
                 if let Page::List(l) = &mut p {
                     if uri == LOCAL {
                         self.files = by_title(&l.tracks);
@@ -549,11 +595,11 @@ impl App {
                     self.start(t, 0);
                     self.running = false;
                 } else {
-                    self.send(Cmd::Outside(uri));
+                    self.send(Cmd::Outside(uri, true));
                 }
             }
-            Ev::Here(t) => {
-                self.running = true;
+            Ev::Here(t, running) => {
+                self.running = running;
                 self.play_from(vec![t], 0, Named::default());
                 self.running = false;
             }
@@ -632,6 +678,21 @@ impl App {
             return self.send(Cmd::Scan(self.set.folders.clone()));
         }
         self.send(Cmd::Open(uri.to_owned()));
+    }
+
+    /// Looks what friends listen to, once a minute while someone's looking.
+    pub fn fetch_friends(&mut self) {
+        if self.signed_in && self.friends_asked.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+            self.friends_asked = Some(Instant::now());
+            self.send(Cmd::Friends);
+        }
+    }
+
+    /// Who made a song, for the panel beside it. Asked for once, and nobody is bothered when it fails.
+    pub fn fetch_credits(&mut self, uri: &str) {
+        if self.signed_in && !is_local(uri) && self.credits_asked.insert(uri.to_owned()) {
+            self.send(Cmd::Credits(uri.to_owned(), true));
+        }
     }
 
     pub fn want_pics(&mut self, ui: &mut Ui) {
@@ -732,9 +793,33 @@ impl App {
 
     pub fn tracks_of(&self, uri: &str) -> Option<(Vec<Arc<Track>>, Named)> {
         match self.pages.get(uri)? {
-            Page::List(l) => Some((l.tracks.iter().filter(|t| !is_gone(&t.uri)).cloned().collect(), Named { name: l.title.clone(), uri: uri.into() })),
+            Page::List(l) => Some((sorted(&l.tracks, self.sort_of(uri)).into_iter().filter(|t| !is_gone(&t.uri)).collect(), Named { name: l.title.clone(), uri: uri.into() })),
             Page::Artist(a) => Some((a.top.clone(), Named { name: a.name.clone(), uri: uri.into() })),
         }
+    }
+
+    pub fn sort_of(&self, uri: &str) -> Sort {
+        self.set.sorts.get(uri).copied().unwrap_or_default()
+    }
+
+    /// The songs of the open playlist, searched and sorted as asked for.
+    pub fn shown(&mut self, l: &List) -> Arc<Vec<Arc<Track>>> {
+        if self.list_of != l.uri {
+            (self.list_of, self.list_find) = (l.uri.clone(), Field::default());
+        }
+        let (find, sort, n) = (self.list_find.text.trim().to_lowercase(), self.sort_of(&l.uri), l.tracks.len());
+        if let Some(s) = &self.shown
+            && (&s.0, s.1, &s.2, s.3) == (&l.uri, n, &find, sort)
+        {
+            return s.4.clone();
+        }
+        let mut v = sorted(&l.tracks, sort);
+        if !find.is_empty() {
+            v.retain(|t| [&t.title, &t.album.name, &t.artist_line()].iter().any(|s| s.to_lowercase().contains(&find)));
+        }
+        let v = Arc::new(v);
+        self.shown = Some((l.uri.clone(), n, find, sort, v.clone()));
+        v
     }
 
     /// In Liked Songs or in one of the account's own playlists.
@@ -755,6 +840,9 @@ impl App {
     pub fn run(&mut self, ui: &mut Ui) {
         for a in std::mem::take(&mut self.acts) {
             self.act(a, ui);
+        }
+        if self.stats.tick(&self.p) && !self.demo {
+            self.send(Cmd::SaveStats(Box::new(self.stats.clone())));
         }
         if let Some(t) = self.typed_at {
             // ask while typing, but not for every letter
@@ -972,7 +1060,7 @@ impl App {
                 self.send(Cmd::AddTo(uri, t.iter().map(|t| t.uri.clone()).collect()));
             }
             Act::TakeFrom(uri, t) => {
-                self.own = None;
+                (self.own, self.shown) = (None, None);
                 if let Some(Page::List(l)) = self.pages.get_mut(&uri)
                     && let Some(i) = l.tracks.iter().position(|x| x.uri == t.uri)
                 {
@@ -997,6 +1085,18 @@ impl App {
                 self.send(Cmd::Describe(uri, name, desc));
             }
             Act::Radio(uri) => self.send(Cmd::Radio(uri)),
+            Act::PlayUri(uri) => self.send(Cmd::Outside(uri, false)),
+            Act::Public(uri, on) => {
+                for i in self.lib.items.iter_mut().filter(|i| i.uri == uri) {
+                    i.public = on;
+                }
+                self.say(if on { "Everyone can see this playlist on your profile" } else { "Removed from your profile" });
+                self.send(Cmd::Public(uri, on));
+            }
+            Act::SortList(uri, s) => {
+                if s.0 == 0 { self.set.sorts.remove(&uri) } else { self.set.sorts.insert(uri, s) };
+                self.dirty_set = true;
+            }
             Act::Open(sheet) => {
                 (self.box_a, self.box_b) = Default::default();
                 match &sheet {
@@ -1008,7 +1108,7 @@ impl App {
                             self.box_a.set(&i.title);
                         }
                     }
-                    Sheet::Credits(t) => self.send(Cmd::Credits(t.uri.clone())),
+                    Sheet::Credits(t) => self.send(Cmd::Credits(t.uri.clone(), false)),
                     _ => {}
                 }
                 self.unfocus();
@@ -1128,13 +1228,13 @@ impl App {
                 self.dirty_set = true;
                 self.win.push(a);
             }
-            a @ (Act::Full | Act::Quit | Act::Restart | Act::Minimize | Act::Maximize | Act::Copy(_) | Act::Web(_)) => self.win.push(a),
+            a @ (Act::Full | Act::Mini | Act::Quit | Act::Restart | Act::Minimize | Act::Maximize | Act::Copy(_) | Act::Web(_)) => self.win.push(a),
         }
     }
 
     /// No box has the keyboard.
     pub fn unfocus(&mut self) {
-        for f in [&mut self.field, &mut self.lib_find, &mut self.key, &mut self.box_a, &mut self.box_b] {
+        for f in [&mut self.field, &mut self.lib_find, &mut self.list_find, &mut self.key, &mut self.box_a, &mut self.box_b] {
             f.focus = false;
         }
         self.drop_open = false;

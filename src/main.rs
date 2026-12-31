@@ -9,6 +9,7 @@ mod model;
 mod player;
 mod smtc;
 mod sound;
+mod stats;
 mod ui;
 mod update;
 mod views;

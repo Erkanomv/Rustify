@@ -93,6 +93,9 @@ pub fn id(parts: impl Hash) -> u64 {
     h.finish()
 }
 
+/// The sizes covers are kept in.
+const SIZES: [u32; 4] = [64, 160, 320, 640];
+
 impl Ui {
     pub fn new(g: Gfx) -> Ui {
         Ui {
@@ -360,6 +363,21 @@ impl Ui {
         true
     }
 
+    fn px(&self, r: Rect) -> u32 {
+        let need = (r.w.max(r.h) * self.g.scale).ceil() as u32;
+        *SIZES.iter().find(|s| **s >= need).unwrap_or(&640)
+    }
+
+    /// Whether a cover can be drawn sharply right away. If not, it's asked for.
+    pub fn ready(&mut self, pic: &str, r: Rect) -> bool {
+        let px = self.px(r);
+        let have = pic.is_empty() || self.g.has_pic(&pic_key(pic, px));
+        if !have {
+            self.want.push((pic.to_owned(), px));
+        }
+        have
+    }
+
     pub fn pic(&mut self, pic: &str, r: Rect, radius: f32, alpha: f32) {
         if pic.is_empty() {
             self.g.round(r, radius, Color(0x282828, alpha));
@@ -370,9 +388,7 @@ impl Ui {
         if !self.visible(r) {
             return;
         }
-        let need = (r.w.max(r.h) * self.g.scale).ceil() as u32;
-        const SIZES: [u32; 4] = [64, 160, 320, 640];
-        let px = *SIZES.iter().find(|s| **s >= need).unwrap_or(&640);
+        let px = self.px(r);
         let key = pic_key(pic, px);
         let have = self.g.has_pic(&key);
         if !have {

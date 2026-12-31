@@ -84,6 +84,7 @@ fn clean(l: Vec<Line>, t: &Track) -> Vec<Line> {
         !credit && !header && !MARKS.iter().any(|m| low.contains(m)) && !CJK.iter().any(|m| start.starts_with(m))
     };
     let mut l: Vec<Line> = l.into_iter().filter(|x| sung(&x.text)).collect();
+    l.iter_mut().for_each(narrow);
     // each line lasts until the next one unless its own end is known
     for i in 0..l.len() {
         let next = l.get(i + 1).map_or(t.ms.max(l[i].ms + 1), |n| n.ms);
@@ -92,6 +93,19 @@ fn clean(l: Vec<Line>, t: &Track) -> Vec<Line> {
         }
     }
     l
+}
+
+/// Some sources use the wide signs of Chinese and Japanese text in Latin lines, like the brackets in "la（la）".
+fn narrow(l: &mut Line) {
+    let wide = |c: char| ('\u{ff01}'..='\u{ff5e}').contains(&c);
+    if !l.text.contains(wide) || l.text.chars().any(|c| ('\u{3040}'..'\u{ff00}').contains(&c)) {
+        return;
+    }
+    // one letter for one, because words with their own times are found by position
+    l.text = l.text.chars().map(|c| if wide(c) { char::from_u32(c as u32 - 0xfee0).unwrap_or(c) } else { c }).collect();
+    if l.words.is_empty() {
+        l.text = l.text.replace('(', " (").split_whitespace().collect::<Vec<_>>().join(" ").replace("( ", "(");
+    }
 }
 
 pub fn line(ms: u32, text: &str) -> Line {
@@ -233,6 +247,8 @@ mod tests {
         let got: Vec<_> = l.iter().map(|x| (x.ms, x.end, x.text.as_str())).collect();
         assert_eq!(got[0], (5000, 9000, "♪"));
         assert_eq!(*got.last().unwrap(), (62_500, 90_000, "la la"));
+        let brackets = |s: &str| clean(vec![line(0, s)], &t)[0].text.clone();
+        assert_eq!((brackets("la la（la）"), brackets("\u{6b4c}（la）")), ("la la (la)".into(), "\u{6b4c}（la）".into()));
         assert!(same(&t, "Some Song", "A Band / Other", 91_000) && !same(&t, "Some Song", "A Band", 99_000) && !same(&t, "Other", "A Band", 90_000));
     }
 }
