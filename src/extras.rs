@@ -17,6 +17,43 @@ pub struct Extras {
     plays: HashMap<String, u64>,
 }
 
+/// An artist's or song's public Spotify id.
+pub type Id = [u8; 22];
+
+fn id_of(uri: &str) -> Option<Id> {
+    uri.rsplit(':').next()?.as_bytes().try_into().ok().filter(|b: &Id| b.iter().all(u8::is_ascii_alphanumeric))
+}
+
+/// Artists known for AI-made music, sorted. From a list people keep together (github.com/CennoxX/spotify-ai-blocker, MIT).
+/// Only the list is fetched, once a day; which artists somebody listens to stays here.
+pub async fn ai_artists(http: &reqwest::Client) -> Vec<Id> {
+    const LIST: &str = "https://raw.githubusercontent.com/CennoxX/spotify-ai-blocker/main/SpotifyAiArtists.csv";
+    let path = dir().join("ai.csv");
+    let new = path.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 86_400));
+    if !new {
+        let got = async { http.get(LIST).timeout(Duration::from_secs(30)).send().await?.error_for_status()?.text().await }.await;
+        match got {
+            // yesterday's list is better than a broken one
+            Ok(s) if read_ids(&s).len() > 100 => drop(std::fs::write(&path, s)),
+            Ok(_) => crate::backend::note("ai list: not a list"),
+            Err(e) => crate::backend::note(&format!("ai list: {e}")),
+        }
+    }
+    std::fs::read_to_string(&path).map_or(vec![], |s| read_ids(&s))
+}
+
+/// Lines of `name,id`, where a name may have commas of its own.
+fn read_ids(s: &str) -> Vec<Id> {
+    let mut v: Vec<Id> = s.lines().filter_map(|l| id_of(l.trim_end().rsplit(',').next()?)).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+pub fn is_ai(list: &[Id], uri: &str) -> bool {
+    uri.starts_with("spotify:artist:") && id_of(uri).is_some_and(|i| list.binary_search(&i).is_ok())
+}
+
 /// The artist whose extras a page shows.
 pub fn artist_of(p: &Page) -> Option<String> {
     let uri = match p {
@@ -117,6 +154,26 @@ fn read_header(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fetches the public list. Needs RUSTIFY_DATA in a folder of its own.
+    #[test]
+    #[ignore]
+    fn the_real_ai_list() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let http = reqwest::Client::builder().user_agent("Rustify").build().unwrap();
+        let l = rt.block_on(ai_artists(&http));
+        println!("{} artists", l.len());
+        assert!(l.len() > 5000);
+        assert!(!is_ai(&l, "spotify:artist:5pKCCKE2ajJHZ9KAiaK11H"), "Rihanna isn't one");
+    }
+
+    #[test]
+    fn ai_artists_are_found_by_id_only() {
+        let l = read_ids("artist,id\r\nSome, One,4PbKVheWA7ToOxOrqqzjol\r\nTwo,32PcXsAFr3ArYaHSYr8qGh\nbroken,123\n");
+        assert_eq!(l.len(), 2);
+        assert!(is_ai(&l, "spotify:artist:4PbKVheWA7ToOxOrqqzjol") && is_ai(&l, "spotify:artist:32PcXsAFr3ArYaHSYr8qGh"));
+        assert!(!is_ai(&l, "spotify:track:4PbKVheWA7ToOxOrqqzjol") && !is_ai(&l, "spotify:artist:Two") && !is_ai(&l, ""));
+    }
 
     #[test]
     fn listen_counts_are_read_and_matched() {

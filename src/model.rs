@@ -282,7 +282,22 @@ pub struct Settings {
     pub folders: Vec<String>,
     pub startup: bool,
     pub lyrics_size: f32,
+    /// Fonts of this PC for everything and for the lyrics; empty is Rustify's own.
+    pub font: String,
+    pub lyrics_font: String,
+    /// 0 regular, 1 bold, 2 extra bold.
+    pub lyrics_weight: u8,
+    /// The volume goes up to 200 %.
+    pub loud: bool,
+    /// See `player::QUALITY`.
+    pub quality: u8,
     pub lyrics_blur: bool,
+    /// Songs and artists known to be AI-made are blurred.
+    pub slop: bool,
+    /// Spotify's short loops instead of the cover behind the lyrics, for songs that have one.
+    pub loops: bool,
+    /// The faint shapes on the stage turn slowly.
+    pub shapes: bool,
     /// Megabytes of covers kept on the disk.
     pub cache_mb: u32,
     pub mono: bool,
@@ -342,7 +357,15 @@ impl Default for Settings {
             folders: vec![],
             startup: false,
             lyrics_size: 36.0,
+            font: String::new(),
+            lyrics_font: String::new(),
+            lyrics_weight: 1,
+            loud: false,
+            quality: 1,
             lyrics_blur: true,
+            slop: false,
+            loops: true,
+            shapes: true,
             cache_mb: 400,
             mono: false,
             explicit: true,
@@ -361,8 +384,18 @@ impl Default for Settings {
 
 impl Settings {
     /// What the sound goes through. Mono needs the same detour as the equalizer.
+    pub fn tune(&self) -> crate::player::Tune {
+        crate::player::Tune { leveling: self.leveling, fade: self.crossfade, quality: self.quality }
+    }
+
+    /// How far the volume goes: twice as far for those who asked for it.
+    pub fn loudest(&self) -> f32 {
+        if self.loud { 2.0 } else { 1.0 }
+    }
+
     pub fn eq(&self) -> crate::sound::Eq {
-        (self.eq_on || self.mono, if self.eq_on { self.eq } else { [0.0; 6] }, self.mono)
+        // more than Spotify's own loudest only works on the way through Rustify, like the equalizer
+        (self.eq_on || self.mono || self.loud, if self.eq_on { self.eq } else { [0.0; 6] }, self.mono)
     }
 
     pub fn allows(&self, t: &Track) -> bool {

@@ -89,6 +89,9 @@ pub type Eq = (bool, [f32; 6], bool);
 struct Shape {
     bells: Vec<Bell>,
     pre: f32,
+    /// How far a sound that's too loud is held down right now, and how fast it's let go again, per sample.
+    held: f32,
+    ease: f32,
     /// Both ears hear the same.
     mono: bool,
 }
@@ -96,11 +99,11 @@ struct Shape {
 impl Shape {
     fn new(on: bool, db: &[f32; 6], rate: f32) -> Shape {
         if !on {
-            return Shape { bells: vec![], pre: 1.0, mono: false };
+            return Shape { bells: vec![], pre: 1.0, held: 1.0, ease: 1.0 / (0.15 * rate), mono: false };
         }
         // boosts are made room for, so loud songs don't crackle
         let top = db.iter().fold(0.0f32, |a, b| a.max(*b));
-        Shape { bells: db.iter().enumerate().filter(|(_, d)| d.abs() > 0.05).map(|(i, d)| Bell::new(i, *d, rate)).collect(), pre: 10f32.powf(-top / 20.0), mono: false }
+        Shape { bells: db.iter().enumerate().filter(|(_, d)| d.abs() > 0.05).map(|(i, d)| Bell::new(i, *d, rate)).collect(), pre: 10f32.powf(-top / 20.0), held: 1.0, ease: 1.0 / (0.15 * rate), mono: false }
     }
 
     fn of((on, db, mono): &Eq, rate: u32) -> Shape {
@@ -116,7 +119,13 @@ impl Shape {
             for b in &mut self.bells {
                 y = b.run(y, i % 2);
             }
-            *x = y.clamp(-1.0, 1.0);
+            *x = y;
+        }
+        // peaks are turned down as a whole and let go softly. Cutting them off would crackle
+        for f in stereo.chunks_exact_mut(2) {
+            let fits = (0.98 / f[0].abs().max(f[1].abs()).max(1e-6)).min(1.0);
+            self.held = if fits < self.held { fits } else { self.held + (fits - self.held) * self.ease };
+            (f[0], f[1]) = (f[0] * self.held, f[1] * self.held);
         }
     }
 }
@@ -531,7 +540,7 @@ impl Voice {
         if b.is_empty() && self.file.over && waiting == 0 {
             return Ok(true);
         }
-        self.shape.run(&mut b, volume * volume);
+        self.shape.run(&mut b, volume.min(1.0).powi(2) * volume.max(1.0));
         self.faded(&mut b);
         self.out.as_ref().unwrap().write(&b)?;
         Ok(false)
@@ -837,7 +846,7 @@ impl Mixer {
             self.out = Some(o);
         }
         let o = self.out.as_ref().unwrap();
-        self.shape.run(&mut b, self.sol.gain() / HUSH);
+        self.shape.run(&mut b, self.sol.gain() / HUSH * self.volume.max(1.0));
         let room = (o.size - o.waiting()?) as usize * 2;
         b.truncate(room);
         o.write(&b)
@@ -854,6 +863,19 @@ mod tests {
 
     fn tone(hz: f32, n: usize, a: f32) -> Vec<f32> {
         (0..n).flat_map(|i| [(i as f32 / 48_000.0 * hz * std::f32::consts::TAU).sin() * a; 2]).collect()
+    }
+
+    #[test]
+    fn twice_as_loud_never_leaves_its_bounds() {
+        let quiet = tone(200.0, 4800, 0.3);
+        let (mut s, mut b) = (Shape::new(false, &[0.0; 6], 48_000.0), quiet.clone());
+        s.run(&mut b, 2.0);
+        assert!((level(&b) / level(&quiet) - 2.0).abs() < 0.01); // room enough: exactly twice
+        let mut b = tone(200.0, 48_000, 0.9);
+        s.run(&mut b, 2.0);
+        assert!(b.iter().all(|x| x.abs() <= 0.981));
+        // held down evenly instead of cut flat: the wave keeps its shape
+        assert!((level(&b[48_000..]) - 0.98 / 2f32.sqrt()).abs() < 0.03, "{}", level(&b[48_000..]));
     }
 
     #[test]

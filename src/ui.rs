@@ -54,6 +54,14 @@ pub struct Hit {
     pub double: bool,
 }
 
+/// A value on its way: where it is, how fast it moves, and when it was last used.
+#[derive(Default, Clone, Copy)]
+struct Anim {
+    v: f32,
+    speed: f32,
+    used: u32,
+}
+
 #[derive(Default, Clone, Copy)]
 struct Scroll {
     pos: f32,
@@ -79,7 +87,9 @@ pub struct Ui {
     pub drag: Option<u64>,
     /// Where the mouse button went down.
     pub from: (f32, f32),
-    anims: HashMap<u64, f32>,
+    anims: HashMap<u64, Anim>,
+    /// Counts pictures, so values nobody asks for any more can go.
+    age: u32,
     /// Nothing glides, for people who'd rather not have movement.
     pub still: bool,
     /// The new look: soft shapes, a wavy line for the time.
@@ -88,6 +98,8 @@ pub struct Ui {
     pub foot: f32,
     /// Nothing reacts in here, because something else is drawn over it later in the same frame.
     pub hole: Option<Rect>,
+    /// What's drawn now is on its way out: it's seen, but nothing in it reacts.
+    pub ghost: bool,
     scrolls: HashMap<u64, Scroll>,
     covers: Vec<Rect>,
     covers_next: Vec<Rect>,
@@ -122,10 +134,12 @@ impl Ui {
             drag: None,
             from: (0.0, 0.0),
             anims: HashMap::new(),
+            age: 0,
             still: false,
             fresh: false,
             foot: 0.0,
             hole: None,
+            ghost: false,
             scrolls: HashMap::new(),
             covers: vec![],
             covers_next: vec![],
@@ -160,8 +174,10 @@ impl Ui {
         (i.pressed, i.released, i.right, i.double, i.wheel) = (false, false, false, false, 0.0);
         i.keys.clear();
         i.text.clear();
-        if self.anims.len() > 2000 {
-            self.anims.clear();
+        self.age = self.age.wrapping_add(1);
+        if self.anims.len() > 3000 {
+            let now = self.age;
+            self.anims.retain(|_, a| now.wrapping_sub(a.used) < 600);
         }
         self.more |= self.g.end()?;
         Ok(())
@@ -171,13 +187,16 @@ impl Ui {
 
     /// Marks an area drawn on top (a menu, a dropdown): what's underneath stops reacting there.
     pub fn cover(&mut self, r: Rect) {
+        if self.ghost {
+            return;
+        }
         self.covers_next.push(r);
         self.top = true;
     }
 
     pub fn over(&self, r: Rect) -> bool {
         let (x, y) = (self.i.x, self.i.y);
-        self.i.inside && r.has(x, y) && self.hole.is_none_or(|h| !h.has(x, y)) && self.clips.last().is_none_or(|c| c.has(x, y)) && (self.top || !self.covers.iter().any(|c| c.has(x, y)))
+        !self.ghost && self.i.inside && r.has(x, y) && self.hole.is_none_or(|h| !h.has(x, y)) && self.clips.last().is_none_or(|c| c.has(x, y)) && (self.top || !self.covers.iter().any(|c| c.has(x, y)))
     }
 
     pub fn hit(&mut self, id: u64, r: Rect) -> Hit {
@@ -210,20 +229,58 @@ impl Ui {
 
     // ---------- movement ----------
 
-    /// Eases a value towards `to`; `rate` is how many times per second it closes most of the gap.
+    /// Moves a value to `to` like a spring that never overshoots: it gathers speed, slows down softly, and keeps its
+    /// speed when the goal changes on the way. `rate` is how many times per second it closes most of the gap.
     pub fn ease(&mut self, id: u64, to: f32, rate: f32) -> f32 {
+        let used = self.age;
+        let a = self.anims.entry(id).or_insert(Anim { v: to, speed: 0.0, used });
+        a.used = used;
         if self.still {
-            self.anims.insert(id, to);
+            (a.v, a.speed) = (to, 0.0);
             return to;
         }
-        let v = self.anims.entry(id).or_insert(to);
-        *v += (to - *v) * (1.0 - (-rate * self.dt).exp());
-        if (to - *v).abs() < 0.004 {
-            *v = to;
+        if a.v == to && a.speed == 0.0 {
+            return to;
+        }
+        // solved exactly, so a slow picture can't make it shoot past
+        let w = rate * 2.15;
+        let (gap, fade) = (a.v - to, (-w * self.dt).exp());
+        let push = a.speed + w * gap;
+        a.v = to + (gap + push * self.dt) * fade;
+        a.speed = (a.speed - w * push * self.dt) * fade;
+        let near = if to.abs() > 4.0 { 0.05 } else { 0.004 };
+        if (a.v - to).abs() < near && a.speed.abs() < near * 20.0 {
+            (a.v, a.speed) = (to, 0.0);
         } else {
             self.more = true;
         }
-        *v
+        a.v
+    }
+
+    /// A size that differs between the usual look and the new one.
+    pub fn look(&self, usual: f32, new: f32) -> f32 {
+        if self.fresh { new } else { usual }
+    }
+
+    /// Blurs what's drawn next, unless the mouse is on it. `clear` ends it.
+    pub fn blur(&mut self, key: u64, over: bool) {
+        self.g.fog = self.ease(id((key, "fog")), !over as u8 as f32, 12.0);
+    }
+
+    pub fn clear(&mut self) {
+        self.g.fog = 0.0;
+    }
+
+    /// A colour that passes over to `to`.
+    pub fn hue(&mut self, key: u64, to: Color, rate: f32) -> Color {
+        let part = |shift: u32| (to.0 >> shift & 255) as f32 / 255.0;
+        let [r, g, b] = [16u32, 8, 0].map(|s| (self.ease(id((key, s)), part(s), rate) * 255.0).round().clamp(0.0, 255.0) as u32);
+        Color(r << 16 | g << 8 | b, to.1)
+    }
+
+    /// Which control the mouse button went down on.
+    pub fn by(&self) -> Option<u64> {
+        self.press
     }
 
     /// How far something that just opened has faded in.
@@ -236,7 +293,7 @@ impl Ui {
 
     /// Puts an eased value somewhere at once.
     pub fn settle(&mut self, id: u64, v: f32) {
-        self.anims.insert(id, v);
+        self.anims.insert(id, Anim { v, speed: 0.0, used: self.age });
     }
 
     pub fn wake_in(&mut self, secs: f32) {
@@ -323,8 +380,9 @@ impl Ui {
         let h = self.button(key, Rect::centered(cx, cy, size.max(32.0), size.max(32.0)));
         let t = self.ease(id((key, "glow")), if h.over { 1.0 } else { 0.0 }, 22.0);
         let lit = if c == SUB { WHITE } else if c == RUST { Color(0xff9560, 1.0) } else { c };
-        let k = if h.held { 0.98 } else { 1.0 + 0.04 * t };
-        self.g.icon(icon, Rect::centered(cx, cy, size * k, size * k), c.mix(lit, t).a(if h.held { 0.7 } else { 1.0 }));
+        let p = self.ease(id((key, "down")), h.held as u8 as f32, 30.0);
+        let k = 1.0 + 0.04 * t - 0.12 * p;
+        self.g.icon(icon, Rect::centered(cx, cy, size * k, size * k), c.mix(lit, t).a(1.0 - 0.3 * p));
         if h.over && !tip.is_empty() {
             self.tip(key, tip, Rect::centered(cx, cy, size, size));
         }
@@ -335,7 +393,8 @@ impl Ui {
     pub fn play_btn(&mut self, key: u64, cx: f32, cy: f32, d: f32, playing: bool, bg: Color, alpha: f32) -> Hit {
         let h = self.button(key, Rect::centered(cx, cy, d, d));
         let t = self.ease(id((key, "glow")), if h.over { 1.0 } else { 0.0 }, 22.0);
-        let k = if h.held { 1.0 } else { 1.0 + 0.04 * t };
+        let p = self.ease(id((key, "down")), h.held as u8 as f32, 30.0);
+        let k = 1.0 + 0.04 * t - 0.09 * p;
         let c = if bg == RUST { RUST.mix(Color(0xff9560, 1.0), t) } else { bg };
         if self.fresh {
             // the large ones turn slowly while the music plays
@@ -353,13 +412,14 @@ impl Ui {
     /// only needs as many pictures as move its edge.
     pub fn turning(&mut self, key: u64, size: f32, speed: f32, on: bool) -> f32 {
         let on = on && !self.still;
-        let v = self.anims.entry(key).or_insert(0.0);
+        let a = self.anims.entry(key).or_default();
+        a.used = self.age;
         if on {
-            *v = (*v + speed * self.span) % std::f32::consts::TAU;
+            a.v = (a.v + speed * self.span) % std::f32::consts::TAU;
         }
-        let v = *v;
+        let v = a.v;
         if on {
-            self.wake_in((1.0 / (size * speed)).clamp(1.0 / 30.0, 1.0 / 12.0));
+            self.wake_in((1.0 / (size * speed)).clamp(1.0 / 60.0, 1.0 / 24.0));
         }
         v
     }

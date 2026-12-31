@@ -107,8 +107,8 @@ fn top(app: &mut App, ui: &mut Ui, w: f32, x: f32, hot: &mut Vec<Rect>) {
         hot.push(Rect::centered(bx, cy, 36.0, 36.0));
     }
     let (from, to) = (x + 84.0, w - 134.4 - 16.0);
-    let sw = (to - from).clamp(120.0, 480.0);
-    let s = rect(((x + w - sw) / 2.0).min(to - sw).max(from), cy - 20.0, sw, 40.0);
+    let sw = (to - from).clamp(120.0, 340.0);
+    let s = rect(((x + w - sw) / 2.0).min(to - sw).max(from), cy - 18.0, sw, 36.0);
     search_box(app, ui, s);
     hot.push(s);
     hot.extend(caption(app, ui, w, 40.0));
@@ -122,14 +122,14 @@ fn side(app: &mut App, ui: &mut Ui, r: Rect, hot: &mut Vec<Rect>) {
     let open = r.w > 72.0;
     let logo = rect(r.x + 4.0, r.y, if open { 130.0 } else { r.w - 8.0 }, 40.0);
     let h = ui.button(id("app menu"), logo);
-    let (lx, ly) = (if open { r.x + 26.0 } else { r.cx() }, logo.cy());
+    let (lx, ly) = (r.x + 36.0, logo.cy());
     let t = ui.ease(id("logo"), h.over as u8 as f32, 12.0);
     ui.g.shape(Form::Sun, lx, ly, 15.0 + t, t * TAU / 8.0, RUST);
     for (i, tall) in [13.0, 8.5, 4.0].into_iter().enumerate() {
         ui.g.round(Rect::centered(lx - 4.3 + i as f32 * 4.6, ly, 3.0, tall), 1.5, BLACK);
     }
     if open {
-        ui.g.text("Rustify", 18.0, W::Black, r.x + 50.0, ly, 100.0, WHITE);
+        ui.g.text("Rustify", 18.0, W::Black, r.x + 60.0, ly, 100.0, WHITE);
     }
     if h.click {
         app.acts.push(Act::Menu(r.x, logo.bottom() + 4.0, app_menu(app)));
@@ -152,9 +152,9 @@ fn side(app: &mut App, ui: &mut Ui, r: Rect, hot: &mut Vec<Rect>) {
         }
         let c = if on || h.over { WHITE } else { SUB };
         let icon = if on && icon == "home" { "home_on" } else { icon };
-        ui.g.icon(icon, Rect::centered(if open { b.x + 22.0 } else { b.cx() }, b.cy(), 20.0, 20.0), if on { RUST } else { c });
+        ui.g.icon(icon, Rect::centered(r.x + 36.0, b.cy(), 20.0, 20.0), if on { RUST } else { c });
         if open {
-            ui.g.text(name, 15.0, W::Bold, b.x + 46.0, b.cy(), b.w - 52.0, c);
+            ui.g.text(name, 15.0, W::Bold, r.x + 60.0, b.cy(), b.w - 62.0, c);
         } else if h.over {
             ui.tip(id(("place", icon)), name, rect(b.right(), b.cy() + 6.0, 60.0, 0.0));
         }
@@ -170,7 +170,7 @@ fn side(app: &mut App, ui: &mut Ui, r: Rect, hot: &mut Vec<Rect>) {
 
     let h = ui.button(id("me"), if open { rect(me.x, me.y, me.w - 84.0, me.h) } else { me });
     ui.g.round(me, 8.0, if h.over { RAISED } else { BASE });
-    let f = Rect::centered(if open { me.x + 30.0 } else { me.cx() }, me.cy(), 34.0, 34.0);
+    let f = Rect::centered(me.x + 36.0, me.cy(), 34.0, 34.0);
     if app.lib.face.is_empty() {
         ui.g.shape(Form::Sun, f.cx(), f.cy(), 18.0, 0.0, Color(0x535353, 1.0));
         let who = app.lib.user.chars().next().unwrap_or('R').to_uppercase().to_string();
@@ -182,7 +182,7 @@ fn side(app: &mut App, ui: &mut Ui, r: Rect, hot: &mut Vec<Rect>) {
         app.acts.push(me_menu(app, me.x, me.y - 262.0));
     }
     if open {
-        ui.g.text(&app.lib.user.clone(), 14.0, W::Bold, me.x + 56.0, me.cy(), me.w - 146.0, WHITE);
+        ui.g.text(&app.lib.user.clone(), 14.0, W::Bold, me.x + 62.0, me.cy(), me.w - 152.0, WHITE);
         let on = app.set.right == 3;
         if ui.icon_btn(id("friends"), "people", me.right() - 26.0, me.cy(), 18.0, if on { RUST } else { SUB }, "Friend activity").click {
             app.acts.push(Act::Right(3));
@@ -200,8 +200,8 @@ fn player(app: &mut App, ui: &mut Ui, r: Rect) {
     let cy = r.cy();
     let tint = tone(app, &t.cover, Kind::Playlist);
     let past = app.swap.old.as_ref().map_or(tint, |o| tone(app, &o.cover, Kind::Playlist));
-    ui.g.shadow(r, 24.0, 24.0, 6.0, 0.5);
-    ui.g.round(r, 24.0, past.mix(tint, app.swap.text).mix(Color(0x1d1d1d, 1.0), 0.78));
+    ui.g.shadow(r, r.h / 2.0, 24.0, 6.0, 0.5);
+    ui.g.round(r, r.h / 2.0, past.mix(tint, app.swap.text).mix(Color(0x1d1d1d, 1.0), 0.78));
 
     let wide = r.w >= 820.0;
     let mid = r.x + if wide { 122.0 } else { 78.0 };
@@ -209,10 +209,10 @@ fn player(app: &mut App, ui: &mut Ui, r: Rect) {
     let c = rect(mid + if wide { 114.0 } else { 74.0 }, cy - 26.0, 52.0, 52.0);
     let h = ui.button(id("bar cover"), c);
     app.stage_from = (c.cx(), c.cy());
-    swap_cover(app, ui, "bar cover", &t, c, 6.0);
+    swap_cover(app, ui, "bar cover", &t, c, 10.0);
     let k = ui.ease(id("bar cover up"), h.over as u8 as f32, 18.0);
     if k > 0.0 {
-        ui.g.round(c, 6.0, BLACK.a(0.55 * k));
+        ui.g.round(c, 10.0, BLACK.a(0.55 * k));
         ui.g.icon("fold", Rect::centered(c.cx(), c.cy(), 20.0, 20.0), WHITE.a(k));
         ui.tip(id("bar cover"), "Open the stage", c);
     }
@@ -236,9 +236,9 @@ fn player(app: &mut App, ui: &mut Ui, r: Rect) {
     }
     btn(app, ui, "queue", app.set.right == 2, "Queue", Act::Right(2));
     let mut end = btn(app, ui, "mic", app.set.right == 4, "Lyrics", Act::Right(4));
-    if r.w >= 620.0 {
-        volume(app, ui, rect(end - 76.0, cy - 2.0, 88.0, 4.0), r);
-        end -= 124.0;
+    if r.w >= 660.0 {
+        volume(app, ui, rect(end - 114.0, cy - 2.0, 88.0, 4.0), r);
+        end -= 162.0;
     } else if r.w >= 480.0 {
         let icon = vol_icon(app);
         end = btn(app, ui, icon, false, "Mute", Act::Mute);
@@ -246,12 +246,12 @@ fn player(app: &mut App, ui: &mut Ui, r: Rect) {
 
     // name and time in between
     let tx = c.right() + 14.0;
-    let tw = end + 4.0 - tx;
+    let tw = end - 32.0 - tx;
     if tw < 60.0 {
         return;
     }
     let ny = cy - 13.0;
-    let nw = tw - 30.0;
+    let nw = tw;
     let (old, a, dy) = swap_names(app);
     if let Some((o, a)) = old {
         ui.g.text(&o.title, 14.0, W::Bold, tx, ny, nw, WHITE.a(a));
@@ -263,7 +263,7 @@ fn player(app: &mut App, ui: &mut Ui, r: Rect) {
     if nw - w > 40.0 {
         artist_links(app, ui, id("bar artists"), &t, 13.0, tx + w + 9.0, ny + 0.5 + dy, nw - w - 9.0, SUB.a(a));
     }
-    save_btn(app, ui, id("bar like"), tx + tw - 10.0, ny, 16.0, &t, true);
+    save_btn(app, ui, id("bar like"), tx + tw + 22.0, cy, 18.0, &t, true);
     let times = tw > 190.0;
     let line = if times { rect(tx + 42.0, cy + 13.0, tw - 84.0, 4.0) } else { rect(tx, cy + 13.0, tw, 4.0) };
     if let Some((shown, len)) = seek(app, ui, line).filter(|_| times) {
@@ -279,7 +279,7 @@ pub fn words_panel(app: &mut App, ui: &mut Ui, r: Rect) {
     let (f, old) = song.as_ref().map_or((1.0, None), |t| turned(app, ui, t));
     ui.push(r);
     if let Some(t) = &song {
-        behind(app, ui, r, t, old.as_ref(), f);
+        behind(app, ui, r, t, true);
     }
     ui.g.text("Lyrics", 16.0, W::Bold, r.x + 20.0, r.y + 32.0, 200.0, WHITE);
     if ui.icon_btn(id("close words"), "close", r.right() - 28.0, r.y + 32.0, 16.0, SUB, "Close").click {
@@ -319,8 +319,9 @@ pub fn slider(ui: &mut Ui, r: Rect, f: f32, hot: bool) {
 /// The time as a wave that travels while the music plays and lies flat while it doesn't.
 pub fn time_line(ui: &mut Ui, r: Rect, f: f32, hot: bool, playing: bool) {
     let x = r.x + r.w * f;
-    let high = ui.ease(id(("wave", r.y as i32, r.w as i32)), if playing && !hot { 3.2 } else { 0.0 }, 9.0);
-    let phase = ui.turning(id("wave"), 4.0, 2.4, playing && high > 0.0);
+    // it moves for as long as it's there, so it sinks to rest instead of freezing
+    let high = ui.ease(id("wave high"), if playing { 3.2 } else { 0.0 }, 5.0);
+    let phase = ui.turning(id("wave"), 4.0, 2.4, high > 0.0);
     ui.g.wave(r.x, x - 6.0, r.cy(), high, -phase, 3.6, RUST);
     track(ui, r, x, hot);
 }
@@ -336,20 +337,17 @@ fn pill(ui: &mut Ui, x: f32, cy: f32, s: &str) -> f32 {
 
 pub fn list_head(app: &mut App, ui: &mut Ui, r: Rect, l: &List, y: f32, cs: f32, tint: Color) {
     let p = pad(r.w);
-    let playing = app.p.ctx.uri == l.uri && app.p.playing;
     let high = 48.0 + cs + p + 110.0;
     ui.g.gradient(rect(r.x, y, r.w, high), &[(0.0, tint.mix(BASE, 0.5)), (1.0, BASE)]);
     let soft = tint.mix(WHITE, 0.3);
     ui.g.shape(Form::Flower, r.right() - 70.0, y + 70.0, 210.0, 0.3, soft.a(0.09));
     ui.g.shape(Form::Sun, r.right() - 330.0, y + cs + 40.0, 84.0, 0.2, soft.a(0.07));
 
-    let c = rect(r.x + p + cs * 0.12, y + 48.0, cs, cs);
-    let turn = ui.turning(id("head"), cs * 0.7, 0.07, playing);
-    ui.g.shape(Form::Cookie, c.cx(), c.cy(), cs * 0.73, turn, soft.a(0.34));
-    ui.g.shadow(c, 8.0, 24.0, 4.0, 0.4);
+    let c = rect(r.x + p, y + 48.0, cs, cs);
+    ui.g.shadow(c, 12.0, 40.0, 8.0, 0.45);
     list_cover(app, ui, l, c);
 
-    let tx = c.right() + p + cs * 0.12;
+    let tx = c.right() + p;
     let tw = r.right() - p - tx;
     let cy = c.bottom() - 15.0;
     let mut x = tx;
@@ -417,17 +415,18 @@ fn stage(app: &mut App, ui: &mut Ui, w: f32, h: f32) -> Vec<Rect> {
     let all = rect(0.0, 0.0, w, h);
     let (f, old) = turned(app, ui, &t);
     let out = 1.0 - (1.0 - f).powi(3);
-    behind(app, ui, all, &t, old.as_ref(), f);
-    ui.g.shape(Form::Flower, w * 0.06, h * 0.16, h * 0.36, 0.5, WHITE.a(0.025));
-    ui.g.shape(Form::Cookie, w * 0.97, h * 0.9, h * 0.42, 0.0, WHITE.a(0.025));
-    ui.g.shape(Form::Sun, w * 0.62, h * 0.04, h * 0.16, 0.0, WHITE.a(0.02));
+    behind(app, ui, all, &t, true);
+    let spin = ui.turning(id("shapes"), h * 0.3, 0.07, app.p.playing && app.set.shapes);
+    ui.g.shape(Form::Flower, w * 0.06, h * 0.16, h * 0.36, 0.5 + spin, WHITE.a(0.025));
+    ui.g.shape(Form::Cookie, w * 0.97, h * 0.9, h * 0.42, -spin, WHITE.a(0.025));
+    ui.g.shape(Form::Sun, w * 0.62, h * 0.04, h * 0.16, 2.0 * spin, WHITE.a(0.02));
 
     // where everything stands
     let beside = app.set.stage;
     let roomy = w >= 800.0;
     let bare = !roomy && beside > 0; // no room for both: the lines or the queue instead of the cover
     let s = ui.ease(id("stage beside"), (roomy && beside > 0) as u8 as f32, 9.0);
-    const BELOW: f32 = 176.0;
+    const BELOW: f32 = 204.0;
     let free = h - 64.0 - 20.0 - BELOW;
     let rad = (free / 2.5).min(w * 0.19).clamp(40.0, 270.0);
     let cx = w * (0.5 - 0.22 * s);
@@ -439,12 +438,14 @@ fn stage(app: &mut App, ui: &mut Ui, w: f32, h: f32) -> Vec<Rect> {
     let kind = app.set.pulse;
     let k = ui.ease(id("pulse"), (kind > 0 && app.p.playing) as u8 as f32, 5.0);
     if k > 0.0 {
-        ui.wake_in(1.0 / 30.0);
-        let b = if app.demo { pulse::made_up() } else { pulse::bands() }.map(|v| v * k);
+        ui.wake_in(1.0 / 60.0);
+        let b = follow(app, ui, k);
         let c = tone(app, &t.cover, Kind::Playlist).mix(WHITE, 0.42);
+        let c = ui.hue(id("pulse hue"), c, 5.0);
+        let turn = ui.turning(id("around"), rad, 0.12, app.p.playing);
         match kind {
             1 | 2 => floor(ui, w, h, &b, kind == 1, c),
-            _ if !bare => around(ui, (cx, ccy, rad), &b, kind == 3, c),
+            _ if !bare => around(ui, (cx, ccy, rad), &b, kind == 3, c, turn),
             _ => {}
         }
     }
@@ -477,6 +478,8 @@ fn stage(app: &mut App, ui: &mut Ui, w: f32, h: f32) -> Vec<Rect> {
         ui.g.text(&format!("\u{2212}{}", clock(len.saturating_sub(shown))), 12.0, W::Regular, time.right() + 12.0, time.cy(), 60.0, WHITE.a(0.65));
     }
     let by = ty + 112.0;
+    let vol = rect(cx - 72.0, by + 44.0, 144.0, 4.0);
+    volume(app, ui, vol, rect(vol.x, vol.y - 14.0, vol.w, 32.0));
     transport(app, ui, cx, by, true);
     save_btn(app, ui, id("stage like"), cx - 132.0, by, 18.0, &t, true);
     if ui.icon_btn(id("stage more"), "dots", cx + 132.0, by, 20.0, SUB, "More options").click {
@@ -543,60 +546,78 @@ fn stage(app: &mut App, ui: &mut Ui, w: f32, h: f32) -> Vec<Rect> {
     hot
 }
 
-/// The levels along the bottom: low notes in the middle, high ones at both sides.
+/// The levels as a soft line: 0 is the first of them, `n - 1` the last.
+fn smooth(x: f32, n: usize, level: impl Fn(usize) -> f32) -> f32 {
+    let i = x as usize;
+    let at = |k: isize| level((i as isize + k).clamp(0, n as isize - 1) as usize);
+    let f = x.fract();
+    // a cubic spline that has no corners and never swings past its points
+    let w = [(1.0 - f).powi(3), 3.0 * f.powi(3) - 6.0 * f * f + 4.0, -3.0 * f.powi(3) + 3.0 * f * f + 3.0 * f + 1.0, f.powi(3)];
+    (0..4).map(|k| w[k] * at(k as isize - 1)).sum::<f32>() / 6.0
+}
+
+/// Every level follows the music at its own speed, quickly up and slowly down, once per picture.
+fn follow(app: &mut App, ui: &mut Ui, on: f32) -> [f32; pulse::N] {
+    let to = if app.demo { pulse::made_up() } else { pulse::bands() };
+    let dt = ui.span.min(0.1);
+    for (b, t) in app.bands.iter_mut().zip(to) {
+        *b += (t - *b) * (1.0 - (-dt * if t > *b { 20.0 } else { 6.0 }).exp());
+    }
+    app.bands.map(|b| b * on)
+}
+
+/// Along the bottom, the low notes in the middle.
 fn floor(ui: &mut Ui, w: f32, h: f32, b: &[f32; pulse::N], bars: bool, c: Color) {
     let high = h * 0.13;
     let n = 2 * pulse::N;
     let level = |i: usize| b[if i < pulse::N { pulse::N - 1 - i } else { i - pulse::N }];
+    let (top, foot) = ((h - high, c.a(0.5)), (h, c.a(0.18)));
     if bars {
         let step = w / n as f32;
-        for i in 0..n {
-            let t = 4.0 + level(i) * high;
-            ui.g.fill(rect(i as f32 * step + step * 0.18, h - t, step * 0.64, t), c.a(0.32));
-        }
+        let wide = step * 0.5;
+        let all: Vec<_> = (0..n).map(|i| [((i as f32 + 0.5) * step, h + wide), ((i as f32 + 0.5) * step, h - 2.0 - level(i) * high)]).collect();
+        ui.g.sticks(&all, wide, top, foot);
     } else {
-        for (k, a) in [(1.0, 0.16), (0.62, 0.22)] {
+        const M: usize = 14;
+        // fewer, broader hills than there are levels
+        let hill = |i: usize| (0..n).filter(|k| k * M / n == i).map(level).sum::<f32>() / (n as f32 / M as f32);
+        let hills: [f32; M] = std::array::from_fn(hill);
+        for (k, a) in [(1.25, 0.5), (0.75, 0.8)] {
             let mut pts = vec![(-2.0, h + 2.0)];
-            pts.extend((0..=160).map(|i| {
-                let x = i as f32 / 160.0 * (n - 1) as f32;
-                (i as f32 / 160.0 * (w + 4.0) - 2.0, h - 4.0 - smooth(x, n, level) * high * k)
-            }));
+            pts.extend((0..=120).map(|i| i as f32 / 120.0).map(|x| (x * (w + 4.0) - 2.0, h - 4.0 - smooth(x * (M - 1) as f32, M, |i| hills[i]) * high * k)));
             pts.push((w + 2.0, h + 2.0));
-            ui.g.blob(&pts, c.a(a));
+            ui.g.blob_fade(&pts, (top.0, top.1.a(a)), (foot.0, foot.1.a(a)));
         }
     }
 }
 
-/// Between two levels it bends instead of breaking.
-fn smooth(x: f32, n: usize, level: impl Fn(usize) -> f32) -> f32 {
-    let i = (x as usize).min(n - 1);
-    let f = x - i as f32;
-    let f = f * f * (3.0 - 2.0 * f);
-    level(i) * (1.0 - f) + level((i + 1).min(n - 1)) * f
-}
-
-/// The levels around the cover: low notes at the bottom, high ones at the top, both sides alike.
-fn around(ui: &mut Ui, (cx, cy, rad): (f32, f32, f32), b: &[f32; pulse::N], rays: bool, c: Color) {
-    let at = |turn: f32, r: f32| {
-        let (s, co) = (turn * TAU + TAU / 4.0).sin_cos();
+/// Around the cover. The levels go round it three times, there and back, so no side is louder than another, and all of it turns slowly.
+fn around(ui: &mut Ui, (cx, cy, rad): (f32, f32, f32), b: &[f32; pulse::N], rays: bool, c: Color, turn: f32) {
+    const M: usize = 9;
+    let part: [f32; M] = std::array::from_fn(|i| {
+        let (from, to) = (i * pulse::N / M, (i + 1) * pulse::N / M);
+        b[from..to].iter().sum::<f32>() / (to - from) as f32
+    });
+    let level = |x: f32| {
+        let x = (x * 3.0).fract();
+        smooth((1.0 - (2.0 * x - 1.0).abs()) * (M - 1) as f32, M, |i| part[i])
+    };
+    let at = |x: f32, r: f32| {
+        let (s, co) = (x * TAU + turn).sin_cos();
         (cx + r * co, cy + r * s)
     };
-    // 0 at the bottom, 1 at the top
-    let up = |turn: f32| 1.0 - (2.0 * turn - 1.0).abs();
-    let level = |turn: f32| smooth(up(turn) * (pulse::N - 1) as f32, pulse::N, |i| b[i]);
+    let (top, foot) = (c.mix(WHITE, 0.35), c);
+    let far = rad * 1.3;
     if rays {
-        const N: usize = 96;
-        let mut pts = Vec::with_capacity(N * 4);
-        for i in 0..N {
-            let (a, d) = (i as f32 / N as f32, 0.28 / N as f32);
-            let r = rad * (1.07 + 0.25 * level(a));
-            pts.extend([at(a - d, rad * 1.04), at(a - d, r), at(a + d, r), at(a + d, rad * 1.04)]);
-        }
-        ui.g.blob(&pts, c.a(0.55));
+        const N: usize = 90;
+        let all: Vec<_> = (0..N).map(|i| i as f32 / N as f32).map(|x| [at(x, rad * 1.05), at(x, rad * (1.08 + 0.24 * level(x)))]).collect();
+        ui.g.sticks(&all, (rad * 0.026).max(2.0), (cy - far, top.a(0.85)), (cy + far, foot.a(0.6)));
     } else {
-        for (k, a) in [(0.27, 0.16), (0.16, 0.24)] {
-            let pts: Vec<_> = (0..240).map(|i| i as f32 / 240.0).map(|t| at(t, rad * (1.02 + k * level(t)))).collect();
-            ui.g.blob(&pts, c.a(a));
+        for (k, a) in [(0.34, 0.22), (0.2, 0.75)] {
+            let pts: Vec<_> = (0..216).map(|i| i as f32 / 216.0).map(|x| at(x, rad * (1.03 + k * level(x)))).collect();
+            ui.g.blob_fade(&pts, (cy - far, top.a(a)), (cy + far, foot.a(a * 0.75)));
         }
     }
 }
+
+

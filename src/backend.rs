@@ -1,5 +1,6 @@
 //! Everything that waits: Spotify's servers, the audio, the disk. The window only sends wishes here and hears back.
 use crate::gfx::{Pixels, decode, tint};
+use crate::film::{self, Film};
 use crate::model::*;
 use crate::player::{Do, Player, Status, Tune};
 use crate::sound::{self, LOCAL, S, is_local};
@@ -60,6 +61,10 @@ pub enum Cmd {
     Pic(String, u32),
     Art(String, String),
     Lyrics(Arc<Track>),
+    /// The short loop of a song, if it has one.
+    Film(String),
+    /// The list of artists known for AI-made music.
+    Slop,
     /// A song, from where, and whether it may blend with the one before.
     Play(String, u32, bool),
     Preload(String),
@@ -138,6 +143,10 @@ pub enum Ev {
     Pic(String, u32, Option<(Pixels, Option<u32>)>),
     Art(String, Vec<u8>),
     Lyrics(String, Vec<Line>),
+    Film(String, Film),
+    Slop(Vec<crate::extras::Id>),
+    /// What Spotify is really sending: its name for it, and the bits per sample if it tells.
+    Quality(String, u8),
     Playing(String, u32),
     Paused(String, u32),
     Ended(String),
@@ -184,7 +193,7 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
     if log::set_logger(&Warnings).is_ok() {
         log::set_max_level(log::LevelFilter::Warn);
     }
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("runtime");
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
     let _in = rt.enter();
     let http = reqwest::Client::builder().user_agent("Rustify").timeout(Duration::from_secs(15)).build().expect("web client");
     let set = load::<Settings>("settings.json").unwrap_or_default();
@@ -225,7 +234,7 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
         },
         http.clone(),
         set.volume,
-        Tune { leveling: set.leveling, fade: set.crossfade },
+        set.tune(),
     );
     let b = Arc::new(Back {
         tx,
@@ -470,6 +479,14 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
                     b.say(Ev::Art(uri, bytes));
                 }
             })),
+            Cmd::Slop => drop(rt.spawn(async move { b.say(Ev::Slop(crate::extras::ai_artists(&b.http).await)) })),
+            Cmd::Film(uri) => drop(rt.spawn(async move {
+                match b.film(&uri).await {
+                    Ok(Some(f)) => b.say(Ev::Film(uri, f)),
+                    Ok(None) => {}
+                    Err(e) => note(&format!("loop: {e}")),
+                }
+            })),
             Cmd::Lyrics(t) => drop(rt.spawn(async move {
                 let l = b.lyrics(&t).await;
                 b.say(Ev::Lyrics(t.uri.clone(), l));
@@ -642,6 +659,27 @@ impl Back {
             }
         }
         Ok(out)
+    }
+
+    /// The addresses of the short silent loops some songs have, by song.
+    async fn loops(&self, uris: &[String]) -> Res<HashMap<String, String>> {
+        use librespot_protocol::canvaz::entity_canvaz_response::Canvaz;
+        let got: HashMap<String, Canvaz> = self.batch(ExtensionKind::CANVAZ, uris).await?;
+        Ok(got.into_iter().filter(|(_, c)| c.url.starts_with("https://canvaz.scdn.co/") && c.url.ends_with(".mp4")).map(|(u, c)| (u, c.url)).collect())
+    }
+
+    /// A song's loop, ready to show. It's kept among the pictures, so it loads once.
+    async fn film(&self, uri: &str) -> Res<Option<Film>> {
+        let Some(url) = self.loops(&[uri.to_owned()]).await?.remove(uri) else { return Ok(None) };
+        let name: String = url.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
+        let path = dir().join("img").join(&name[name.len().saturating_sub(120)..]);
+        if !path.exists() {
+            let b = self.http.get(url).send().await?.error_for_status()?.bytes().await?;
+            let (half, path) = (path.with_extension("half"), path.clone());
+            tokio::task::spawn_blocking(move || std::fs::write(&half, b).and_then(|_| std::fs::rename(&half, &path))).await??;
+        }
+        let f = tokio::task::spawn_blocking(move || film::read(&path)).await??;
+        Ok(Some(f).filter(|f| !f.frames.is_empty()))
     }
 
     async fn tracks(&self, uris: &[String]) -> Res<Vec<Arc<Track>>> {
@@ -1714,6 +1752,31 @@ mod tests {
         wait("friends", 15, &mut |e| if let Ev::Friends(f) = e { Some(format!("{}, {} live, {} with recent artists", f.len(), f.iter().filter(|f| f.song.is_some()).count(), f.iter().filter(|f| !f.recent.is_empty()).count())) } else { None });
         send(Cmd::More(songs[0].uri.clone(), songs.iter().take(5).map(|t| t.uri.clone()).collect()));
         wait("similar songs", 12, &mut |e| if let Ev::More(_, t) = e { Some(t.len().to_string()) } else { None });
+    }
+
+    /// The short loops of the liked songs, from the real account. Only reads.
+    #[test]
+    #[ignore]
+    fn loops() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (etx, erx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || run(rx, etx, || {}));
+        let l: Library = load("library.json").unwrap();
+        let t = std::time::Instant::now();
+        while !matches!(erx.recv_timeout(Duration::from_secs(25)).expect("no library"), Ev::Library(_)) {}
+        l.liked.iter().take(30).for_each(|u| tx.send(Cmd::Film(u.clone())).unwrap());
+        let mut n = 0;
+        while let Ok(e) = erx.recv_timeout(Duration::from_secs(20).saturating_sub(t.elapsed())) {
+            if let Ev::Film(_, f) = e {
+                println!("{} x {}, {} frames after {:.1} s", f.w, f.h, f.frames.len(), t.elapsed().as_secs_f32());
+                let p = &f.frames[f.frames.len() / 2];
+                let mut out = format!("P6 {} {} 255\n", f.w, f.h).into_bytes();
+                p.chunks(4).for_each(|c| out.extend([c[2], c[1], c[0]]));
+                std::fs::write(dir().join(format!("loop{n}.ppm")), out).unwrap();
+                n += 1;
+            }
+        }
+        println!("{n} loops for {} songs", l.liked.len().min(30));
     }
 
     /// The plays on every device, from the real account. Only reads.

@@ -35,6 +35,8 @@ struct State {
     rx: Receiver<Ev>,
     smtc: Option<smtc::Controls>,
     hot: Vec<Rect>,
+    /// The window has round corners right now.
+    round: bool,
     /// Frames still owed: a click changes things after they were drawn, so it always gets a second one.
     due: u8,
     last: Instant,
@@ -137,8 +139,8 @@ impl State {
                     Key::Space => Act::Toggle,
                     Key::Right if i.ctrl => Act::Next,
                     Key::Left if i.ctrl => Act::Prev,
-                    Key::Up if i.ctrl => Act::Volume((app.set.volume + 0.1).min(1.0)),
-                    Key::Down if i.ctrl => Act::Volume((app.set.volume - 0.1).max(0.0)),
+                    Key::Up if i.ctrl => Act::Volume(app.set.volume + 0.1),
+                    Key::Down if i.ctrl => Act::Volume(app.set.volume - 0.1),
                     Key::Char('S') => Act::Shuffle,
                     Key::Char('R') => Act::Repeat,
                     Key::Char('A') => Act::SelectAll,
@@ -187,6 +189,14 @@ pub fn shot(args: &[String]) -> Result<()> {
     let real = args.iter().any(|a| a == "--real");
     let mut st = state(g, !real, || {});
     st.app.set.classic = !args.iter().any(|a| a == "--new");
+    if args.iter().any(|a| a == "--ai") {
+        (st.app.set.slop, st.app.ai_page) = (true, true); // as if everything on the page were
+    }
+    st.app.set.loud = args.iter().any(|a| a == "--loud");
+    if args.iter().any(|a| a == "--loud") {
+        st.app.set.volume = 1.4;
+    }
+    st.app.set.loops = args.iter().any(|a| a == "--loop");
     st.app.part = opt("--part", "0").parse().unwrap_or(0);
     st.app.set.lib_open = opt("--lib", "open") == "open";
     st.app.set.right = opt("--right", "1").parse().unwrap_or(1);
@@ -332,6 +342,7 @@ fn state(g: Gfx, demo: bool, wake: impl Fn() + Send + Sync + Clone + 'static) ->
         rx,
         smtc: None,
         hot: vec![],
+        round: false,
         due: 2,
         last: Instant::now(),
         moving: false,
@@ -346,6 +357,11 @@ fn state(g: Gfx, demo: bool, wake: impl Fn() + Send + Sync + Clone + 'static) ->
 
 /// `away` puts the window outside every screen and never takes the focus, for testing while someone uses the PC.
 /// `again` is the start right after an update: the old program may take a moment to go.
+/// Windows gives a window without a frame its shadow only if a bit of frame is left. The picture hides that bit.
+fn shade(hwnd: HWND, on: bool) {
+    let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cyBottomHeight: on as i32, ..Default::default() }) };
+}
+
 pub fn run(demo: bool, away: bool, again: bool) -> Result<()> {
     unsafe {
         // LyricDrop looks for a player with "Spotify" in its id; the demo stays out of its way
@@ -382,10 +398,10 @@ pub fn run(demo: bool, away: bool, again: bool) -> Result<()> {
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, name, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1360, 840, None, None, Some(inst), None)?;
+        let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, CLASS, name, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1360, 840, None, None, Some(inst), None)?;
         let dark = 1i32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cyBottomHeight: 1, ..Default::default() }); // keeps Windows' shadow; the picture hides the rest
+        shade(hwnd, true);
 
         let addr = hwnd.0 as isize;
         let wake = move || {
@@ -441,7 +457,9 @@ pub fn run(demo: bool, away: bool, again: bool) -> Result<()> {
 unsafe fn tick(hwnd: HWND) -> Result<()> {
     unsafe {
         let asleep = asleep(hwnd);
+        let zoomed = IsZoomed(hwnd).as_bool();
         let Some((acts, cursor, title)) = with(|s| -> Result<_> {
+            s.app.zoomed = zoomed;
             if asleep {
                 s.doze();
             } else if let Err(e) = s.frame() {
@@ -450,11 +468,18 @@ unsafe fn tick(hwnd: HWND) -> Result<()> {
                     return Err(e);
                 }
                 let (scale, (w, h)) = (s.ui.g.scale, s.ui.g.size);
+                s.ui.g.detach();
                 let mut g = Gfx::new()?;
                 g.scale = scale;
                 g.attach(hwnd, w, h)?;
                 s.ui.g = g;
                 s.due = 2;
+            }
+            let round = s.ui.g.window > 0.0 && s.ui.g.sees_through();
+            if s.round != round {
+                // Windows' shadow is square and would show behind round corners
+                s.round = round;
+                shade(hwnd, !round);
             }
             let mut title = None;
             if let Some(t) = &s.app.p.cur {
@@ -1070,6 +1095,31 @@ mod tests {
     #[test]
     fn hovering_never_moves_the_classic_panels() {
         hovering(true)
+    }
+
+    /// What opened a menu closes it again, in both looks.
+    #[test]
+    fn a_second_click_closes_the_menu() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let mut st = state(Gfx::new().unwrap(), true, || {});
+        st.ui.g.attach_offscreen(1370, 835).unwrap();
+        for (classic, x, y) in [(true, 38.0, 33.0), (false, 70.0, 30.0)] {
+            st.app.set.classic = classic;
+            (st.ui.i.x, st.ui.i.y, st.ui.i.inside) = (x, y, true);
+            for n in 0..6 {
+                for _ in 0..3 {
+                    st.frame().unwrap();
+                }
+                (st.ui.i.down, st.ui.i.pressed) = (true, true);
+                st.frame().unwrap();
+                (st.ui.i.down, st.ui.i.released) = (false, true);
+                st.frame().unwrap();
+                st.frame().unwrap();
+                assert_eq!(st.app.menu.is_some(), n % 2 == 0, "classic {classic}, click {n}");
+            }
+        }
     }
 
     fn hovering(classic: bool) {

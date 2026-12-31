@@ -3,6 +3,7 @@ mod app;
 mod backend;
 mod demo;
 mod extras;
+mod film;
 mod gfx;
 mod icons;
 mod model;

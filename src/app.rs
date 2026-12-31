@@ -1,10 +1,12 @@
 //! The app's state: what's open, what's playing, and what happens when something is clicked.
 use crate::backend::{Cmd, Ev, Jam};
+use crate::film::Film;
+use crate::gfx::Color;
 use crate::sound::{Files, LOCAL, by_title, found, is_gone, is_local};
 use crate::model::*;
 use crate::stats::Stats;
 use crate::ui::{Field, Ui, id, pic_key};
-use crate::player::{Status, Tune};
+use crate::player::Status;
 use crate::update::{News, Step};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -39,6 +41,8 @@ pub enum Act {
     Next,
     Prev,
     Seek(u32),
+    /// For the lyrics or for everything, and which.
+    Font(bool, String),
     Volume(f32),
     Mute,
     Shuffle,
@@ -270,6 +274,8 @@ pub struct Menu {
     pub y: f32,
     pub items: Vec<(String, &'static str, Act)>,
     pub fresh: bool,
+    /// The button that opened it.
+    pub by: Option<u64>,
 }
 
 pub struct App {
@@ -294,12 +300,30 @@ pub struct App {
     /// How far the lyrics were scrolled away from the song, and when.
     pub look: (f32, Option<Instant>),
     pub turn: Turn,
+    /// Behind the lyrics now, and before.
+    pub ground: (Option<Ground>, Option<Ground>),
+    pub film: Reel,
+    /// Artists known for AI-made music, sorted; empty while nobody wants them blurred.
+    pub ai: Vec<crate::extras::Id>,
+    /// The page that's being drawn belongs to one of them.
+    pub ai_page: bool,
+    /// What Spotify really sends.
+    pub quality: (String, u8),
+    /// The levels of the music as they're drawn.
+    pub bands: [f32; crate::pulse::N],
     pub swap: Swap,
     /// How tall everything beside the song turned out last time.
     pub now_h: f32,
     pub stats_h: f32,
     /// It opened in this very frame, so the click that opened it doesn't close it.
     pub sheet_new: bool,
+    pub sheet_by: Option<u64>,
+    /// The button whose menu the current mouse press closed. Letting go on it doesn't open that menu again.
+    pub shut: Option<u64>,
+    /// Fading away.
+    pub menu_was: Option<Menu>,
+    pub sheet_was: Option<Sheet>,
+    pub sort_was: Option<(f32, f32)>,
     /// The two boxes such a window can have.
     pub box_a: Field,
     pub box_b: Field,
@@ -328,6 +352,8 @@ pub struct App {
     /// The stage is open.
     pub stage: bool,
     /// Where it grows from: the cover in the player.
+    /// The window fills the screen.
+    pub zoomed: bool,
     pub stage_from: (f32, f32),
     /// Which part of the settings the new look shows.
     pub part: usize,
@@ -398,6 +424,23 @@ pub struct Swap {
     pub text: f32,
 }
 
+/// What fills the page behind the lyrics: a cover's small picture, or nothing but its colour.
+#[derive(Clone, PartialEq)]
+pub struct Ground {
+    pub pic: String,
+    pub flat: Color,
+}
+
+/// The loop behind the lyrics: the one that shows, how far it is, and the one that waits for it to be gone.
+#[derive(Default)]
+pub struct Reel {
+    pub now: Option<(String, Film)>,
+    pub at: f32,
+    pub next: Option<(String, Film)>,
+    /// The song it was last asked for.
+    pub asked: String,
+}
+
 /// One song giving way to the next on the lyrics page.
 #[derive(Default)]
 pub struct Turn {
@@ -414,7 +457,7 @@ pub const LIKED: &str = "spotify:collection:tracks";
 
 impl App {
     pub fn new(tx: Box<dyn Fn(Cmd)>, demo: bool) -> App {
-        let set: Settings = if demo { Settings::default() } else { load("settings.json").unwrap_or_default() };
+        let set: Settings = if demo { Settings { classic: !std::env::args().any(|a| a == "--new"), ..Default::default() } } else { load("settings.json").unwrap_or_default() };
         let lib: Library = if demo { Library::default() } else { load("library.json").unwrap_or_default() };
         let mut app = App {
             liked: lib.liked.iter().cloned().collect(),
@@ -435,10 +478,21 @@ impl App {
             settings_h: 0.0,
             look: (0.0, None),
             turn: Turn::default(),
+            ground: (None, None),
+            film: Reel::default(),
+            ai: vec![],
+            ai_page: false,
+            quality: Default::default(),
+            bands: [0.0; crate::pulse::N],
             swap: Swap { now: None, old: None, at: Instant::now(), text: 1.0 },
             now_h: 0.0,
             stats_h: 0.0,
             sheet_new: false,
+            sheet_by: None,
+            shut: None,
+            menu_was: None,
+            sheet_was: None,
+            sort_was: None,
             box_a: Field::default(),
             box_b: Field::default(),
             credits: HashMap::new(),
@@ -457,6 +511,7 @@ impl App {
             right_was: 1,
             panels: (0.0, 0.0),
             stage: false,
+            zoomed: false,
             stage_from: (0.0, 0.0),
             part: 0,
             sleep: None,
@@ -526,6 +581,15 @@ impl App {
         app
     }
 
+    /// Whether something by this artist is to be blurred.
+    pub fn is_slop(&self, artist: &str) -> bool {
+        self.set.slop && (self.ai_page || crate::extras::is_ai(&self.ai, artist))
+    }
+
+    pub fn slop_song(&self, t: &Track) -> bool {
+        t.artists.iter().any(|a| self.is_slop(&a.uri))
+    }
+
     pub fn send(&self, c: Cmd) {
         (self.tx)(c)
     }
@@ -544,6 +608,9 @@ impl App {
                 self.lib.user = user;
                 self.send(Cmd::Volume(self.set.volume));
                 self.send(Cmd::Home);
+                if self.set.slop {
+                    self.send(Cmd::Slop);
+                }
                 self.home_asked = Some(Instant::now());
                 self.send(Cmd::Browse);
                 self.send(Cmd::Jam(false));
@@ -788,6 +855,13 @@ impl App {
             }
             Ev::Lyrics(uri, l) => {
                 self.lyrics.insert(uri, Arc::new(l));
+            }
+            Ev::Slop(l) => self.ai = l,
+            Ev::Quality(tier, bits) => self.quality = (tier, bits),
+            Ev::Film(uri, f) => {
+                if self.p.cur.as_ref().is_some_and(|t| t.uri == uri) {
+                    self.film.next = Some((uri, f));
+                }
             }
             Ev::Art(uri, bytes) => self.art = Some((uri, bytes)),
             Ev::Say(s) => self.say(&s),
@@ -1151,7 +1225,12 @@ impl App {
                     self.send(Cmd::Seek(ms));
                 }
             }
+            Act::Font(words, name) => {
+                *(if words { &mut self.set.lyrics_font } else { &mut self.set.font }) = name;
+                self.changed();
+            }
             Act::Volume(v) => {
+                let v = v.clamp(0.0, self.set.loudest());
                 self.set.volume = v;
                 self.dirty_set = !ui.i.down;
                 self.send(Cmd::Volume(v));
@@ -1313,7 +1392,9 @@ impl App {
                 if s.0 == 0 { self.set.sorts.remove(&uri) } else { self.set.sorts.insert(uri, s) };
                 self.dirty_set = true;
             }
+            Act::Open(_) if ui.by().is_some() && ui.by() == self.shut => {}
             Act::Open(sheet) => {
+                self.sheet_by = ui.by();
                 (self.box_a, self.box_b) = Default::default();
                 match &sheet {
                     Sheet::Rename(uri) => {
@@ -1336,7 +1417,10 @@ impl App {
                 self.box_a.focus = matches!(sheet, Sheet::Pick(..) | Sheet::New(_) | Sheet::Rename(_) | Sheet::Folder(_) | Sheet::RenameFolder(_));
                 (self.sheet, self.sheet_new) = (Some(sheet), true);
             }
-            Act::Close => self.sheet = None,
+            Act::Close => {
+                self.shut = self.sheet_by.take();
+                self.sheet = None;
+            }
             Act::Jam(start) => {
                 self.send(Cmd::Jam(start));
                 self.act(Act::Open(Sheet::Jam), ui);
@@ -1352,7 +1436,7 @@ impl App {
             }
             Act::Tune => {
                 self.dirty_set = true;
-                self.send(Cmd::Tune(Tune { leveling: self.set.leveling, fade: self.set.crossfade }));
+                self.send(Cmd::Tune(self.set.tune()));
             }
             Act::Update => {
                 if let Some((n, _)) = &self.news {
@@ -1465,7 +1549,11 @@ impl App {
                 self.pages.clear();
                 self.own = None;
             }
-            Act::Menu(x, y, items) => self.menu = Some(Menu { x, y, items, fresh: true }),
+            Act::Menu(..) if ui.by().is_some() && ui.by() == self.shut => {}
+            Act::Menu(x, y, items) => {
+                self.menu = Some(Menu { x, y, items, fresh: true, by: ui.by() });
+                self.menu_was = None;
+            }
             Act::Forget(uri) => {
                 self.set.searches.retain(|c| c.uri != uri);
                 self.dirty_set = true;

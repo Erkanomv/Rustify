@@ -46,7 +46,12 @@ pub struct Tune {
     pub leveling: u8,
     /// Seconds in which one song blends into the next, 0 to 12.
     pub fade: u8,
+    /// How good Spotify's songs sound: see `QUALITY`.
+    pub quality: u8,
 }
+
+/// What can be chosen, and Spotify's number for it.
+pub const QUALITY: [(&str, u8); 3] = [("High", 3), ("Very high", 4), ("Lossless", 5)];
 
 const HOME: &str = "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip";
 /// How long before the end of a song the next one is handed over, in milliseconds. Enough for it to load.
@@ -63,6 +68,8 @@ fn home() -> PathBuf {
 /// at the end of a song. So nothing counts as playing until Soloist confirms it, and leftovers are cleared before every start.
 #[derive(Default)]
 struct Rules {
+    /// How good the song sounds, as Soloist calls it, and its bits per sample.
+    quality: (String, u8),
     /// The song Rustify wants, and the one Soloist is really on (it may swap in another release of the same song).
     cur: String,
     real: String,
@@ -308,6 +315,14 @@ impl Rules {
                 self.ctx = uri(&v["context"]);
                 self.song(&uri(&v["item"]), now, &mut ev, &mut out);
                 self.length(&v["item"]);
+                let q = &v["audio_quality"];
+                if let Some(tier) = q["tier"].as_str() {
+                    let q = (tier.to_owned(), q["source_bit_depth"].as_u64().unwrap_or(0) as u8);
+                    if self.quality != q {
+                        self.quality = q.clone();
+                        ev.push(Ev::Quality(q.0, q.1));
+                    }
+                }
                 let s = v["status"].as_str().unwrap_or_default();
                 if self.waiting.is_none() {
                     if (s == "playing") != self.playing {
@@ -467,26 +482,30 @@ async fn install(http: &reqwest::Client) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-/// Crossfade has no switch on Soloist's command line. It reads the same line from its settings as the Spotify app does.
-fn blend(data: &std::path::Path, secs: u8) {
+/// Crossfade and quality have no switch on Soloist's command line. It reads the same lines from its settings as the Spotify app does.
+fn prefs(data: &std::path::Path, tune: &Tune) {
     for f in std::fs::read_dir(data.join("settings").join("Users")).into_iter().flatten().flatten().map(|d| d.path().join("prefs")) {
         let Ok(old) = std::fs::read_to_string(&f) else { continue };
-        let Some(new) = blended(&old, secs) else { continue };
+        let new = tuned(&old, tune.fade, QUALITY[tune.quality.min(2) as usize].1);
+        if new == old {
+            continue;
+        }
         let tmp = f.with_extension("rustify");
         if std::fs::write(&tmp, new).and_then(|_| std::fs::rename(&tmp, &f)).is_err() {
-            note("crossfade: the setting couldn't be written");
+            note("crossfade and quality: the setting couldn't be written");
         }
     }
 }
 
-/// None when there's nothing to change.
-fn blended(old: &str, secs: u8) -> Option<String> {
-    if secs == 0 && !old.contains("audio.crossfade_v2=") {
-        return None;
+/// The settings with crossfade and quality as wished. Spotify takes them over once, so its notes about having done that go as well.
+fn tuned(old: &str, secs: u8, quality: u8) -> String {
+    let cross = secs > 0 || old.contains("audio.crossfade_v2=");
+    let ours = |l: &str| (cross && l.starts_with("audio.crossfade")) || l.starts_with("audio.play_bitrate_") || l.starts_with("audio.non_metered_quality_migrated");
+    let mut s: String = old.lines().filter(|l| !ours(l)).map(|l| format!("{l}\n")).collect();
+    if cross {
+        s += &format!("audio.crossfade_v2={}\naudio.crossfade.time_v2={}\n", secs > 0, secs as u32 * 1000);
     }
-    let mut s: String = old.lines().filter(|l| !l.starts_with("audio.crossfade")).map(|l| format!("{l}\n")).collect();
-    s += &format!("audio.crossfade_v2={}\naudio.crossfade.time_v2={}\n", secs > 0, secs as u32 * 1000);
-    Some(s)
+    s + &format!("audio.play_bitrate_enumeration={quality}\naudio.play_bitrate_non_metered_enumeration={quality}\naudio.play_bitrate_non_metered_migrated=true\n")
 }
 
 /// Windows ends Soloist together with Rustify, even after a crash.
@@ -571,7 +590,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Do>, begin: Arc<Notify>, say: impl 
 async fn session(rx: &mut mpsc::UnboundedReceiver<Do>, say: &impl Fn(Ev), volume: &mut f32, tune: &mut Tune) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (data, port) = (home().join("data"), home().join("data").join("ws.port"));
     let _ = std::fs::remove_file(&port);
-    blend(&data, tune.fade);
+    prefs(&data, &tune);
     let mut child = hidden(exe())
         .args(["--device-name", "Rustify", "--integrator-name", "Rustify", "--ws", "127.0.0.1:0", "--cache-size", "1024"])
         .args(["--initial-volume", &((*volume * 100.0).round() as u32).to_string()])
@@ -683,11 +702,13 @@ mod tests {
     }
 
     #[test]
-    fn crossfade_is_the_only_setting_that_changes() {
-        assert_eq!(blended("a=1\n", 0), None);
-        let on = blended("a=1\naudio.crossfade_migrated_to_ps=true\nb=2\n", 5).unwrap();
-        assert_eq!(on, "a=1\nb=2\naudio.crossfade_v2=true\naudio.crossfade.time_v2=5000\n");
-        assert_eq!(blended(&on, 0).unwrap(), "a=1\nb=2\naudio.crossfade_v2=false\naudio.crossfade.time_v2=0\n");
+    fn crossfade_and_quality_are_the_only_settings_that_change() {
+        let q = |n: u8| format!("audio.play_bitrate_enumeration={n}\naudio.play_bitrate_non_metered_enumeration={n}\naudio.play_bitrate_non_metered_migrated=true\n");
+        assert_eq!(tuned("a=1\n", 0, 4), "a=1\n".to_owned() + &q(4));
+        let on = tuned("a=1\naudio.crossfade_migrated_to_ps=true\naudio.non_metered_quality_migrated_to_playback_settings=true\nb=2\n", 5, 4);
+        assert_eq!(on, "a=1\nb=2\naudio.crossfade_v2=true\naudio.crossfade.time_v2=5000\n".to_owned() + &q(4));
+        assert_eq!(tuned(&on, 5, 4), on);
+        assert_eq!(tuned(&on, 0, 5), "a=1\nb=2\naudio.crossfade_v2=false\naudio.crossfade.time_v2=0\n".to_owned() + &q(5));
     }
 
     #[test]
@@ -812,7 +833,7 @@ mod tests {
         let http = reqwest::Client::new();
         let p = {
             let _in = rt.enter();
-            Player::start(move |e| drop(tx.send(e)), http.clone(), 0.0, Tune { leveling: 2, fade: 0 })
+            Player::start(move |e| drop(tx.send(e)), http.clone(), 0.0, Tune { leveling: 2, fade: 0, quality: 1 })
         };
         let t = Instant::now();
         let until = |what: &str, secs: u64, f: &dyn Fn(&Ev) -> bool| {
