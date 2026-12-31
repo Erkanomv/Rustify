@@ -141,8 +141,8 @@ pub enum Ev {
     More(String, Vec<Arc<Track>>),
     Say(String),
     History(Box<crate::stats::Stats>),
-    /// What was played on any device: when the last known play ended, then each new one with its end, in ms.
-    Plays(i64, Vec<(i64, Arc<Track>)>),
+    /// What was played on any device, each with its end in ms, and whether the list was watched all the time before.
+    Plays(Vec<(i64, Arc<Track>)>, bool),
 }
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -606,18 +606,22 @@ impl Back {
 
     /// Looks once a minute for what was played on any device, in the list behind Spotify's own Recents page.
     async fn watch_plays(self: Arc<Self>) {
-        let mut noted = block_in_place(|| load::<crate::stats::Stats>("stats.json")).map_or(0, |s| s.noted);
-        let mut told = false;
+        let mut noted = block_in_place(|| load::<crate::stats::Stats>("stats.json")).map_or(0, |s| s.listed_to);
+        let (mut told, mut looked) = (false, None::<std::time::Instant>);
         loop {
             // the first look comes right after connecting
             tokio::time::sleep(Duration::from_secs(if self.session().is_ok() { 60 } else { 3 })).await;
             match self.plays(noted).await {
-                Ok(Some((before, new))) => {
-                    noted = new.iter().map(|p| p.0).max().unwrap_or(noted);
-                    self.say(Ev::Plays(before, new));
+                Ok(new) => {
+                    // nobody can finish the same song twice within a few minutes unseen
+                    let watched = looked.is_some_and(|t| t.elapsed() < Duration::from_secs(150));
+                    looked = Some(std::time::Instant::now());
+                    if let Some(p) = new.last() {
+                        noted = p.0;
+                        self.say(Ev::Plays(new, watched));
+                    }
                     told = false;
                 }
-                Ok(None) => told = false,
                 Err(e) if !told && self.session().is_ok() => {
                     note(&format!("recent plays: {e}"));
                     told = true;
@@ -627,8 +631,8 @@ impl Back {
         }
     }
 
-    /// The plays that ended after `noted`, and when the one before them did.
-    async fn plays(&self, noted: i64) -> Res<Option<(i64, Vec<(i64, Arc<Track>)>)>> {
+    /// The plays that ended after `noted`, the oldest first.
+    async fn plays(&self, noted: i64) -> Res<Vec<(i64, Arc<Track>)>> {
         let s = self.session()?;
         let mut all = vec![];
         // the newest hundred nearly always reach back far enough; otherwise the whole list
@@ -642,12 +646,11 @@ impl Back {
         }
         let new = all.partition_point(|p| p.0 <= noted);
         if new == all.len() {
-            return Ok(None);
+            return Ok(vec![]);
         }
-        let before = if new > 0 { all[new - 1].0 } else { 0 };
         let uris: Vec<String> = all[new..].iter().map(|p| p.1.clone()).collect();
         let known: HashMap<String, Arc<Track>> = self.tracks(&uris).await?.into_iter().map(|t| (t.uri.clone(), t)).collect();
-        Ok(Some((before, all[new..].iter().filter_map(|p| Some((p.0, known.get(&p.1)?.clone()))).collect())))
+        Ok(all[new..].iter().filter_map(|p| Some((p.0, known.get(&p.1)?.clone()))).collect())
     }
 
     /// Spotify's ZIP, or one of the files from it with its neighbours.
@@ -1490,13 +1493,13 @@ mod tests {
         let (etx, erx) = std::sync::mpsc::channel();
         std::thread::spawn(move || run(rx, etx, || {}));
         let t = std::time::Instant::now();
-        let (before, new) = loop {
-            if let Ev::Plays(b, n) = erx.recv_timeout(Duration::from_secs(25).saturating_sub(t.elapsed())).expect("no plays") {
-                break (b, n);
+        let (new, watched) = loop {
+            if let Ev::Plays(n, w) = erx.recv_timeout(Duration::from_secs(25).saturating_sub(t.elapsed())).expect("no plays") {
+                break (n, w);
             }
         };
         println!("{} plays after {:.1} s", new.len(), t.elapsed().as_secs_f32());
-        s.listed(before, new, crate::stats::local_day);
+        s.listed(new, watched, crate::stats::local_day);
         for w in &s.weeks {
             println!("{}: {} min, {} songs, {} plays, days {:?}", crate::stats::week_name(w.monday), w.ms() / 60_000, w.count, w.songs.iter().map(|s| s.plays).sum::<u32>(), w.days.map(|d| d / 60_000));
         }
