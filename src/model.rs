@@ -20,9 +20,9 @@ pub struct Track {
     pub cover: String,
     #[serde(default)]
     pub added: i64,
-    /// How often it was played in total; 0 when nobody knows.
-    #[serde(default)]
-    pub plays: u64,
+    /// How often everyone together played it. Spotify says 0 below 1,000.
+    #[serde(default, rename = "heard")]
+    pub plays: Option<u64>,
 }
 
 impl Track {
@@ -294,6 +294,8 @@ pub struct Settings {
     pub lyrics_blur: bool,
     /// Songs and artists known to be AI-made are blurred.
     pub slop: bool,
+    /// Playlists have a column with play counts.
+    pub counts: bool,
     /// Spotify's short loops instead of the cover behind the lyrics, for songs that have one.
     pub loops: bool,
     /// The faint shapes on the stage turn slowly.
@@ -364,6 +366,7 @@ impl Default for Settings {
             quality: 1,
             lyrics_blur: true,
             slop: false,
+            counts: true,
             loops: true,
             shapes: true,
             cache_mb: 400,
@@ -428,6 +431,7 @@ pub fn sorted(t: &[Arc<Track>], (by, back): Sort) -> Vec<Arc<Track>> {
         3 => v.sort_by_cached_key(|t| t.album.name.to_lowercase()),
         4 => v.sort_by_key(|t| -t.added),
         5 => v.sort_by_key(|t| t.ms),
+        6 => v.sort_by_key(|t| std::cmp::Reverse(t.plays)),
         _ => {}
     }
     if back {

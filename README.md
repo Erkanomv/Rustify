@@ -97,6 +97,8 @@ Install [Rust](https://rustup.rs) with the Visual Studio C++ tools, then run `bu
 - Rustify isn't made by or affiliated with Spotify. Covers and artist pictures in the screenshots belong to their owners.
 - The sound comes from Spotify's official Soloist, which Rustify downloads from Spotify during setup and keeps up to date. Your library, search and lyrics come through [librespot](https://github.com/librespot-org/librespot), an unofficial library. Spotify doesn't approve it, so using it carries some risk for your account.
 - Everything Rustify keeps (login, Soloist and its key, pictures, recently played songs, listening stats) sits in the `data` folder next to `Rustify.exe`. The login is encrypted for your Windows account.
-- Lyrics come from Spotify, [LRCLIB](https://lrclib.net) and NetEase. Play counts come from [kworb.net](https://kworb.net), and artist pictures that Spotify doesn't have from [TheAudioDB](https://www.theaudiodb.com) through [MusicBrainz](https://musicbrainz.org). Those three are asked about the artist you open and learn nothing about your account.
+- Lyrics come from Spotify, [LRCLIB](https://lrclib.net), NetEase and Kugou. The last three are asked with the song's title, artist and length.
+- Play counts are Spotify's own public totals. Below 1,000 Spotify gives no exact number.
+- Artist pictures that Spotify doesn't have come from [TheAudioDB](https://www.theaudiodb.com) through [MusicBrainz](https://musicbrainz.org). They are asked about the artist you open and learn nothing about your account.
 - The list of AI artists is [spotify-ai-blocker](https://github.com/CennoxX/spotify-ai-blocker) (MIT). Rustify downloads the whole list once a day and compares it on your PC. It can be wrong or miss some.
 - The font is [Figtree](https://github.com/erikdkennedy/figtree) (SIL Open Font License, see `assets`).

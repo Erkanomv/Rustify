@@ -4,6 +4,7 @@ use crate::gfx::*;
 use crate::model::*;
 use crate::player::Status;
 use crate::update::Step;
+use crate::words::PAUSE;
 use crate::sound::{BANDS, LOCAL, is_gone, is_local};
 use crate::ui::*;
 use std::sync::Arc;
@@ -1235,7 +1236,7 @@ fn sort_menu(app: &mut App, ui: &mut Ui) {
 
 // ---------- the main page ----------
 
-const LIST_SORTS: [&str; 6] = ["Custom order", "Title", "Artist", "Album", "Date added", "Length"];
+const LIST_SORTS: [&str; 7] = ["Custom order", "Title", "Artist", "Album", "Date added", "Length", "Plays"];
 
 fn main_view(app: &mut App, ui: &mut Ui, r: Rect) {
     if !ui.fresh {
@@ -1423,7 +1424,7 @@ fn list_page(app: &mut App, ui: &mut Ui, r: Rect, l: &List) {
         actions(app, ui, r, cy, p, &l.uri, playing, &l.title);
         if l.kind != Kind::Album {
             let now = app.sort_of(&l.uri);
-            let label = LIST_SORTS[now.0 as usize % 6];
+            let label = LIST_SORTS[now.0 as usize % 7];
             let right = r.right() - p;
             let bw = ui.g.width(label, 14.0, W::Regular) + 24.0;
             let b = rect(right - bw - 4.0, cy - 16.0, bw + 8.0, 32.0);
@@ -1455,7 +1456,8 @@ fn list_page(app: &mut App, ui: &mut Ui, r: Rect, l: &List) {
     }
 
     let row = rect(r.x + p, 0.0, r.w - 2.0 * p, 56.0);
-    let cols = Cols::new(row, l.kind != Kind::Album, l.kind != Kind::Album && r.w >= 860.0);
+    let list = l.kind != Kind::Album;
+    let cols = Cols::new(row, list, list && r.w >= if app.set.counts { 960.0 } else { 860.0 }, if list { app.set.counts && r.w >= 640.0 } else { true });
     let first = ((off - rows_at) / 56.0).floor().max(0.0) as usize;
     let count = (r.h / 56.0) as usize + 3;
     let ctx = Named { name: l.title.clone(), uri: l.uri.clone() };
@@ -1510,9 +1512,6 @@ fn list_page(app: &mut App, ui: &mut Ui, r: Rect, l: &List) {
         let sort = (l.kind != Kind::Album).then(|| app.sort_of(&l.uri));
         if let Some(s) = cols.header(ui, hy + 18.0, sort) {
             app.acts.push(Act::SortList(l.uri.clone(), s));
-        }
-        if l.kind == Kind::Album && l.tracks.iter().any(|t| t.plays > 0) {
-            ui.g.text_right("Plays", 14.0, W::Regular, row.right() - 150.0, hy + 18.0, SUB);
         }
         ui.g.fill(rect(row.x, hy + 36.0, row.w, 1.0), Color(0xffffff, 0.10));
     }
@@ -1592,22 +1591,25 @@ struct Cols {
     title: (f32, f32),
     album: Option<(f32, f32)>,
     added: Option<(f32, f32)>,
+    /// Where the play counts end.
+    plays: Option<f32>,
 }
 
 impl Cols {
-    fn new(row: Rect, album: bool, added: bool) -> Cols {
+    fn new(row: Rect, album: bool, added: bool, plays: bool) -> Cols {
         let x = row.x + 48.0;
-        let free = row.right() - 16.0 - 120.0 - 16.0 - x;
+        let free = row.right() - 16.0 - 120.0 - 16.0 - x - if plays { 116.0 } else { 0.0 };
+        let plays = plays.then_some(row.right() - 142.0);
         match (album, added) {
             (true, true) => {
                 let u = (free - 32.0) / 13.0;
-                Cols { row, title: (x, u * 6.0), album: Some((x + u * 6.0 + 16.0, u * 4.0)), added: Some((x + u * 10.0 + 32.0, u * 3.0)) }
+                Cols { row, title: (x, u * 6.0), album: Some((x + u * 6.0 + 16.0, u * 4.0)), added: Some((x + u * 10.0 + 32.0, u * 3.0)), plays }
             }
             (true, false) => {
                 let u = (free - 16.0) / 3.0;
-                Cols { row, title: (x, u * 2.0), album: Some((x + u * 2.0 + 16.0, u)), added: None }
+                Cols { row, title: (x, u * 2.0), album: Some((x + u * 2.0 + 16.0, u)), added: None, plays }
             }
-            _ => Cols { row, title: (x, free), album: None, added: None },
+            _ => Cols { row, title: (x, free), album: None, added: None, plays },
         }
     }
 
@@ -1637,6 +1639,10 @@ impl Cols {
         }
         if let Some((x, _)) = self.added {
             name(ui, "Date added", x, 4, by == 4);
+        }
+        if let Some(end) = self.plays {
+            let w = ui.g.width("Plays", 14.0, W::Regular) + if by == 6 { 20.0 } else { 0.0 };
+            name(ui, "Plays", end - w, 6, by == 6);
         }
         name(ui, "", self.row.right() - 64.0, 5, by == 5);
         to
@@ -1681,6 +1687,11 @@ fn artist_links(app: &mut App, ui: &mut Ui, key: u64, t: &Track, size: f32, x: f
         }
         x += w;
     }
+}
+
+/// How often everyone played a song, the way Spotify writes it. Nothing while it isn't known.
+fn heard(t: &Track) -> Option<String> {
+    t.plays.map(|n| if n == 0 { "< 1,000".into() } else { grouped(n) })
 }
 
 fn track_row(app: &mut App, ui: &mut Ui, r: Rect, cols: &Cols, tracks: &[Arc<Track>], i: usize, n: usize, ctx: &Named) {
@@ -1730,9 +1741,8 @@ fn track_row(app: &mut App, ui: &mut Ui, r: Rect, cols: &Cols, tracks: &[Arc<Tra
         ui.blur(key, ui.over(r));
     }
     let mut end = x + w;
-    if t.plays > 0 && cols.album.is_none() {
-        end -= 124.0;
-        ui.g.text_right(&grouped(t.plays), 14.0, W::Regular, r.right() - 150.0, cy, if h.over { WHITE } else { SUB });
+    if let Some((x, s)) = cols.plays.zip(heard(t)) {
+        ui.g.text_right(&s, 14.0, W::Regular, x, cy, if h.over { WHITE } else { SUB });
     } else if ctx.uri.contains(":stats") {
         end -= 84.0; // how often it was played stands there
     }
@@ -2202,7 +2212,7 @@ fn artist_body(app: &mut App, ui: &mut Ui, r: Rect, a: &Artist) {
         ui.g.text("Popular", 24.0, W::Bold, r.x + p, sy + 14.0, w, WHITE);
         sy += 44.0;
         let row = rect(r.x + p, 0.0, w, 56.0);
-        let cols = Cols::new(row, false, false);
+        let cols = Cols::new(row, false, false, true);
         let ctx = Named { name: a.name.clone(), uri: a.uri.clone() };
         for i in 0..n {
             track_row(app, ui, rect(row.x, sy, w, 56.0), &cols, &a.top, i, i + 1, &ctx);
@@ -2344,7 +2354,7 @@ fn results(app: &mut App, ui: &mut Ui, r: Rect, q: &str) {
             }
         }
         1 => {
-            let cols = Cols::new(row, true, false);
+            let cols = Cols::new(row, true, false, app.set.counts && r.w >= 640.0);
             for i in 0..f.tracks.len() {
                 track_row(app, ui, rect(x, y + 108.0 + i as f32 * 56.0, w, 56.0), &cols, &f.tracks, i, i + 1, &ctx);
             }
@@ -2389,7 +2399,11 @@ fn small_row(app: &mut App, ui: &mut Ui, r: Rect, tracks: &[Arc<Track>], i: usiz
         ui.g.icon(if cur && app.p.playing { "pause" } else { "play" }, Rect::centered(c.cx(), c.cy(), 16.0, 16.0), WHITE);
         go |= ui.button(id((key, "p")), c).click;
     }
-    let w = r.w - 60.0 - 126.0;
+    let plays = heard(t).filter(|_| app.set.counts && r.w >= 460.0);
+    let w = r.w - 60.0 - 126.0 - if plays.is_some() { 104.0 } else { 0.0 };
+    if let Some(s) = plays {
+        ui.g.text_right(&s, 14.0, W::Regular, r.right() - 132.0, r.cy(), SUB);
+    }
     ui.g.text(&t.title, 16.0, W::Regular, r.x + 60.0, r.cy() - 10.0, w, if cur { RUST } else { WHITE });
     let mut x = r.x + 60.0;
     if t.explicit {
@@ -2539,11 +2553,26 @@ fn lyrics_card(app: &mut App, ui: &mut Ui, t: &Track, l: &[Line], b: Rect, bg: C
         if y > b.bottom() {
             break;
         }
-        let tb = ui.g.block(if l.text.is_empty() { "\u{266a}" } else { &l.text }, 22.0, W::Words, b.w - 32.0, 0);
+        let near = (1.0 - (i as f32 - sung).abs()).max(0.0);
+        if l.text == PAUSE {
+            if i == p as usize {
+                y -= p.fract() * 41.0;
+            }
+            // here a dot lights up when its third begins: three pictures instead of sixty a second
+            let third = (l.end - l.ms).max(3) / 3;
+            let n = if at == Some(i) { (pos - l.ms) / third + 1 } else { 0 };
+            let f = ui.ease(id((key, i, "dots")), n.min(3) as f32 / 3.0, 5.0);
+            dots(ui, b.x + 21.0, y + 14.0, 24.0, f, (0.45 + 0.55 * near) * a);
+            if (1..3).contains(&n) && app.p.playing {
+                ui.wake_in((l.ms + n * third - pos) as f32 / 1000.0);
+            }
+            y += 41.0;
+            continue;
+        }
+        let tb = ui.g.block(&l.text, 22.0, W::Words, b.w - 32.0, 0);
         if i == p as usize {
             y -= p.fract() * (tb.h + 14.0);
         }
-        let near = (1.0 - (i as f32 - sung).abs()).max(0.0);
         ui.g.draw_block(&tb, b.x + 16.0, y, WHITE.a((0.45 + 0.55 * near) * a));
         y += tb.h + 14.0; // more than between the rows of one line, so it's clear where a new one starts
     }
@@ -2850,7 +2879,7 @@ fn stats(app: &mut App, ui: &mut Ui, r: Rect, week: Option<i32>) {
         let name = format!("stats:{monday}");
         let open = app.expanded.contains(&name);
         let list: Vec<Arc<Track>> = songs.iter().take(if open { 50 } else { 5 }).map(|s| s.track.clone()).collect();
-        let cols = Cols::new(rect(x, 0.0, w, 56.0), false, false);
+        let cols = Cols::new(rect(x, 0.0, w, 56.0), false, false, false);
         let ctx = Named { name: "Listening stats".into(), uri: format!("rustify:artist:stats{monday}") };
         for i in 0..list.len() {
             let row = rect(x, y, w, 56.0);
@@ -3276,6 +3305,15 @@ fn lyrics_page(app: &mut App, ui: &mut Ui, r: Rect) {
     }
 }
 
+/// The three dots of a pause. One after the other they grow and light up, `f` says how far it is.
+fn dots(ui: &mut Ui, x: f32, cy: f32, size: f32, f: f32, a: f32) {
+    for d in 0..3 {
+        let on = (f * 3.0 - d as f32).clamp(0.0, 1.0);
+        let on = on * on * (3.0 - 2.0 * on);
+        ui.g.circle(x + size * d as f32 * 0.5, cy, size * (0.11 + 0.05 * on), WHITE.a(a * (0.3 + 0.7 * on)));
+    }
+}
+
 /// Lines that follow the song; each is a button to its moment. Where the timing is known, words fill as they're sung.
 /// `left` is where a song that's gone had got to: its lines only stand there.
 fn sung(app: &mut App, ui: &mut Ui, r: Rect, t: &Arc<Track>, l: &[Line], left: Option<u32>) {
@@ -3289,7 +3327,7 @@ fn sung(app: &mut App, ui: &mut Ui, r: Rect, t: &Arc<Track>, l: &[Line], left: O
     }
     let mut ys = vec![0.0];
     for x in l {
-        let h = if x.text == "♪" { size * 1.2 } else { ui.g.block(&x.text, size, W::Words, r.w, 0).h };
+        let h = if x.text == PAUSE { size * 1.2 } else { ui.g.block(&x.text, size, W::Words, r.w, 0).h };
         ys.push(ys.last().unwrap() + h + gap);
     }
     let on = ys[at.unwrap_or(0)];
@@ -3323,7 +3361,7 @@ fn sung(app: &mut App, ui: &mut Ui, r: Rect, t: &Arc<Track>, l: &[Line], left: O
     if ui.fresh && live {
         // one highlight that glides from line to line and takes on the size of each
         let n = at.unwrap_or(0);
-        let (wide, tall) = if l[n].text == "♪" { (size * 1.4, size * 1.2) } else { let b = ui.g.block(&l[n].text, size, W::Words, r.w, 0); (b.w, b.h) };
+        let (wide, tall) = if l[n].text == PAUSE { (size * 1.4, size * 1.2) } else { let b = ui.g.block(&l[n].text, size, W::Words, r.w, 0); (b.w, b.h) };
         let y = ui.ease(id((key, "pill y")), ys[n], 9.0) - ys[n] + if tops[n].is_nan() { r.bottom() * 2.0 } else { tops[n] };
         let (pw, ph) = (ui.ease(id((key, "pill w")), wide, 9.0), ui.ease(id((key, "pill h")), tall, 9.0));
         let a = ui.ease(id((key, "pill")), at.is_some() as u8 as f32, 6.0);
@@ -3349,13 +3387,10 @@ fn sung(app: &mut App, ui: &mut Ui, r: Rect, t: &Arc<Track>, l: &[Line], left: O
         let a = ui.ease(id((key, i, "a")), if now { 1.0 } else if h.over { 0.85 } else { dim }, 8.0);
         // it goes out softly at both ends of the page
         let edge = ((lr.cy() - r.y) / 70.0).min((r.bottom() - lr.cy()) / 110.0).clamp(0.0, 1.0);
-        if x.text == "♪" {
+        if x.text == PAUSE {
             let next = l.get(i + 1).map_or(t.ms, |n| n.ms);
             let f = if now { (pos - x.ms) as f32 / (next.saturating_sub(x.ms)).max(1) as f32 } else { 0.0 };
-            for d in 0..3 {
-                let on = (f * 3.0 - d as f32).clamp(0.0, 1.0);
-                ui.g.circle(r.x + size * (0.2 + d as f32 * 0.5), lr.cy(), size * 0.12, WHITE.a(edge * a * (0.3 + 0.7 * on)));
-            }
+            dots(ui, r.x + size * 0.2, lr.cy(), size, f, edge * a);
             moving |= now;
         } else {
             let tb = ui.g.block(&x.text, size, W::Words, r.w, 0);
@@ -3881,6 +3916,11 @@ fn settings(app: &mut App, ui: &mut Ui, r: Rect) {
         }
     }
     if shown(2) {
+        let cy = row(ui, &mut y, "Play counts in playlists and search", "How often everyone together has played a song, straight from Spotify. Albums and artists always show it.", 80.0);
+        if toggle(ui, id("counts"), right, cy, app.set.counts) {
+            app.set.counts ^= true;
+            app.changed();
+        }
         let cy = row(ui, &mut y, "Blur AI-made music", "Songs and artists on a list people keep together (13,000 artists) go out of focus until you point at them. It can be wrong or miss some.", 80.0);
         if toggle(ui, id("slop"), right, cy, app.set.slop) {
             app.set.slop ^= true;

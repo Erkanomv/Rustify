@@ -854,6 +854,9 @@ impl App {
                 }
             }
             Ev::Lyrics(uri, l) => {
+                if l.is_empty() {
+                    self.lyrics_asked.remove(&uri); // perhaps only the connection was gone: ask again next time
+                }
                 self.lyrics.insert(uri, Arc::new(l));
             }
             Ev::Slop(l) => self.ai = l,

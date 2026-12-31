@@ -282,7 +282,7 @@ impl Back {
             }
             f
         };
-        let f = match tokio::join!(quick, self.find_all(q)) {
+        let mut f = match tokio::join!(quick, self.find_all(q)) {
             (Ok(q), Ok(f)) => fill_in(q, f),
             (_, Ok(f)) => f,
             (Ok(f), Err(e)) => {
@@ -291,6 +291,7 @@ impl Back {
             }
             (Err(_), Err(e)) => return Err(e),
         };
+        self.with_counts(&mut f.tracks).await;
         self.say(Ev::Found(q.into(), f));
         Ok(())
     }

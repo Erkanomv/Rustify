@@ -31,7 +31,7 @@ fn track(i: usize) -> Track {
         explicit: i % 5 == 0,
         cover: format!("demo:{a}"),
         added: crate::app::unix_now() - (i as i64 + 1) * 90_000,
-        plays: 0,
+        plays: Some([48_213_907, 1_204_311, 0, 733_020_118, 9_452][i % 5] / (i as u64 / 5 + 1)),
     }
 }
 
@@ -48,7 +48,7 @@ fn list(uri: &str) -> Page {
             name: ARTISTS[n % 8].into(),
             cover: format!("demo:{}", n + 20),
             bio: "A made-up band for trying Rustify out. They formed in a harbor town, wrote three albums about the weather and still rehearse above a bakery.".into(),
-            top: (0..24).filter(|i| i * 7 % 8 == n).chain(0..8).take(10).map(|i| Arc::new(Track { plays: 48_213_907 / (i as u64 + 1), ..track(i) })).collect(),
+            top: (0..24).filter(|i| i * 7 % 8 == n).chain(0..8).take(10).map(|i| Arc::new(Track { plays: Some(48_213_907 / (i as u64 + 1)), ..track(i) })).collect(),
             shelves: vec![Shelf { title: "Albums".into(), cards: cards(1) }, Shelf { title: "Singles and EPs".into(), cards: cards(3) }, Shelf { title: "Similar artists".into(), cards: others }],
             followers: 0,
             label: "Artist".into(),
@@ -58,7 +58,7 @@ fn list(uri: &str) -> Page {
         });
     }
     let album = uri.contains(":album:");
-    let tracks = if uri == LIKED { some(0, 60) } else if album { (0..12).map(|i| { let mut t = track(n + i * 8); t.artists.truncate(1); t.artists[0] = Named { name: ARTISTS[n % 8].into(), uri: format!("spotify:artist:demo{n}") }; t.title = SONGS[(n + i * 5) % 24].into(); t.plays = 9_120_455 / (i as u64 + 1); Arc::new(t) }).collect() } else { some(n * 3, 40) };
+    let tracks = if uri == LIKED { some(0, 60) } else if album { (0..12).map(|i| { let mut t = track(n + i * 8); t.artists.truncate(1); t.artists[0] = Named { name: ARTISTS[n % 8].into(), uri: format!("spotify:artist:demo{n}") }; t.title = SONGS[(n + i * 5) % 24].into(); t.plays = Some(9_120_455 / (i as u64 + 1)); Arc::new(t) }).collect() } else { some(n * 3, 40) };
     Page::List(List {
         uri: uri.into(),
         kind: if uri == LIKED { Kind::Liked } else if album { Kind::Album } else { Kind::Playlist },
@@ -176,14 +176,14 @@ pub fn run(rx: std::sync::mpsc::Receiver<Cmd>, ev: Sender<Ev>, wake: impl Fn()) 
             Ok(Cmd::Seek(ms)) => { let Some(n) = &mut now else { continue }; (n.1, n.2) = (Instant::now(), ms); if n.3 { Ev::Playing(n.0.clone(), ms) } else { Ev::Paused(n.0.clone(), ms) } }
             Ok(Cmd::Lyrics(t)) => {
                 let words = ["Lights come up across the city", "Every word lands right on time", "Hold the note and let it ring", "One more round, we are not done yet", "Turn it up and sing along", "Last line fading into the night"];
-                let lines = (0..t.ms / 4000).map(|i| {
+                let lines = (0..t.ms / 4000).filter(|i| i % 10 < 7).map(|i| {
                     let (text, start) = (words[i as usize % 6], i * 4000 + 1000);
                     let step = 3200 / text.split(' ').count() as u32;
                     let mut at = 0;
                     let timed = text.split(' ').enumerate().map(|(k, w)| { let from = at; at += w.len() as u32 + 1; (start + k as u32 * step, start + (k as u32 + 1) * step, from, (at).min(text.len() as u32)) }).collect();
                     Line { ms: start, end: start + 3600, text: text.into(), words: timed }
                 });
-                Ev::Lyrics(t.uri.clone(), lines.collect())
+                Ev::Lyrics(t.uri.clone(), crate::words::pauses(lines.collect(), t.ms))
             }
             Ok(Cmd::Film(u)) => Ev::Film(u, crate::film::Film::made_up()),
             Ok(Cmd::Home) => Ev::Home(home()),

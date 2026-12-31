@@ -1736,8 +1736,9 @@ dependencies = [
 
 [[package]]
 name = "rustify"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
+ "base64 0.22.1",
  "flate2",
  "futures-util",
  "http",

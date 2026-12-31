@@ -180,6 +180,8 @@ struct Back {
     session: Mutex<Option<Session>>,
     player: Player,
     tracks: Mutex<HashMap<String, Arc<Track>>>,
+    /// Play counts and when they were fetched.
+    counted: Mutex<HashMap<String, (std::time::Instant, u64)>>,
     from_disk: Mutex<HashSet<String>>,
     watch: Mutex<Watch>,
     pages: Semaphore,
@@ -243,6 +245,7 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
         session: Mutex::new(None),
         player,
         tracks: Mutex::new(HashMap::new()),
+        counted: Mutex::new(HashMap::new()),
         from_disk: Mutex::new(HashSet::new()),
         watch: Mutex::default(),
         pages: Semaphore::new(6),
@@ -661,6 +664,41 @@ impl Back {
         Ok(out)
     }
 
+    /// How often each song was played by everyone, straight from Spotify. 0 where it says nothing: that's fewer than 1,000.
+    async fn counts(&self, uris: &[String]) -> Res<HashMap<String, u64>> {
+        // field 3 of a message librespot has no type for yet
+        let got: HashMap<String, protobuf::well_known_types::empty::Empty> = self.batch(ExtensionKind::ON_PLATFORM_REPUTATION_TRAIT, uris).await?;
+        Ok(got.into_iter().map(|(u, m)| (u, if let Some(protobuf::UnknownValueRef::Varint(n)) = m.special_fields.unknown_fields().get(3) { n } else { 0 })).collect())
+    }
+
+    /// Sees to it that the play counts of these songs are known. Spotify changes them once a day, sometimes downwards.
+    async fn count(&self, uris: &[String]) {
+        const FRESH: Duration = Duration::from_secs(6 * 3600);
+        let old: Vec<String> = {
+            let known = self.counted.lock().unwrap();
+            let mut seen = HashSet::new();
+            uris.iter().filter(|u| u.starts_with("spotify:track:") && known.get(*u).is_none_or(|c| c.0.elapsed() > FRESH) && seen.insert(*u)).cloned().collect()
+        };
+        if old.is_empty() {
+            return;
+        }
+        match self.counts(&old).await {
+            Ok(c) => self.counted.lock().unwrap().extend(c.into_iter().map(|(u, n)| (u, (std::time::Instant::now(), n)))),
+            Err(e) => note(&format!("play counts: {e}")), // the songs themselves matter more
+        }
+    }
+
+    /// Adds the play counts to songs that didn't come from `tracks`.
+    async fn with_counts(&self, l: &mut [Arc<Track>]) {
+        self.count(&l.iter().map(|t| t.uri.clone()).collect::<Vec<_>>()).await;
+        let known = self.counted.lock().unwrap();
+        for t in l {
+            if let Some(c) = known.get(&t.uri).filter(|c| t.plays != Some(c.1)) {
+                Arc::make_mut(t).plays = Some(c.1);
+            }
+        }
+    }
+
     /// The addresses of the short silent loops some songs have, by song.
     async fn loops(&self, uris: &[String]) -> Res<HashMap<String, String>> {
         use librespot_protocol::canvaz::entity_canvaz_response::Canvaz;
@@ -688,15 +726,20 @@ impl Back {
             let mut seen = HashSet::new();
             uris.iter().filter(|u| u.starts_with("spotify:track:") && !known.contains_key(*u) && seen.insert(*u)).cloned().collect()
         };
-        if !missing.is_empty() {
-            let got: HashMap<String, meta::Track> = self.batch(ExtensionKind::TRACK_V4, &missing).await?;
-            let mut known = self.tracks.lock().unwrap();
-            for (uri, t) in got {
-                known.insert(uri.clone(), Arc::new(track(uri, &t)));
-            }
+        // both at once, so the counts cost no extra time
+        let (got, ()) = tokio::join!(async { if missing.is_empty() { Ok(HashMap::new()) } else { self.batch::<meta::Track>(ExtensionKind::TRACK_V4, &missing).await } }, self.count(uris));
+        let (mut known, counted) = (self.tracks.lock().unwrap(), self.counted.lock().unwrap());
+        for (uri, t) in got? {
+            known.insert(uri.clone(), Arc::new(track(uri, &t)));
         }
-        let known = self.tracks.lock().unwrap();
-        Ok(uris.iter().filter_map(|u| known.get(u).cloned()).collect())
+        let one = |u: &String| {
+            let t = known.get_mut(u)?;
+            if let Some(c) = counted.get(u).filter(|c| t.plays != Some(c.1)) {
+                Arc::make_mut(t).plays = Some(c.1);
+            }
+            Some(t.clone())
+        };
+        Ok(uris.iter().filter_map(one).collect())
     }
 
     /// What is playing on the account right now, on whichever device. Looking registers nothing and changes nothing.
@@ -883,10 +926,10 @@ impl Back {
                 }
                 block_in_place(|| save(&page_file(&uri), &p));
                 self.say(Ev::Page(p.clone()));
-                // the page is up; what others know about the artist joins it a moment later
+                // the page is up; a wide picture from elsewhere joins it a moment later
                 if let Some(w) = who.filter(|_| known.is_none_or(|x| x.old())) {
                     drop(turn);
-                    crate::extras::fetch(&self.http, &w, !matches!(&p, Page::Artist(a) if !a.header.is_empty())).await.apply(&mut p);
+                    crate::extras::fetch(&self.http, &w).await.apply(&mut p);
                     block_in_place(|| save(&page_file(&uri), &p));
                     self.say(Ev::Page(p));
                 }
@@ -1241,7 +1284,7 @@ fn track(uri: String, t: &meta::Track) -> Track {
         explicit: t.explicit(),
         cover: album_cover(&t.album),
         added: 0,
-        plays: 0,
+        plays: None,
     }
 }
 
@@ -1702,7 +1745,7 @@ mod tests {
                     }
                     album = f.albums.first().map_or(album.clone(), |a| a.uri.clone());
                     let pics = f.tracks.iter().filter(|t| !t.cover.is_empty()).count();
-                    Some(format!("{} songs ({pics} covers), {} artists, {} albums, {} playlists, {} people", f.tracks.len(), f.artists.len(), f.albums.len(), f.playlists.len(), f.people.len()))
+                    Some(format!("{} songs ({pics} covers, {} play counts), {} artists, {} albums, {} playlists, {} people", f.tracks.len(), f.tracks.iter().filter(|t| t.plays.is_some()).count(), f.artists.len(), f.albums.len(), f.playlists.len(), f.people.len()))
                 }
                 Ev::Say(s) => Some(s),
                 _ => None,
@@ -1732,7 +1775,7 @@ mod tests {
         }
         let mut songs = vec![];
         send(Cmd::Open(crate::app::LIKED.into()));
-        wait("liked", 12, &mut |e| if let Ev::Page(Page::List(l)) = e { songs = l.tracks; Some(songs.len().to_string()) } else { None });
+        wait("liked", 12, &mut |e| if let Ev::Page(Page::List(l)) = e { songs = l.tracks; Some(format!("{}, {} with play counts", songs.len(), songs.iter().filter(|t| t.plays.is_some()).count())) } else { None });
         for t in songs.iter().take(6) {
             send(Cmd::Lyrics(t.clone()));
             wait("lyrics", 12, &mut |e| if let Ev::Lyrics(_, l) = e { Some(format!("{} lines, {} timed word by word", l.len(), l.iter().filter(|x| !x.words.is_empty()).count())) } else { None });
