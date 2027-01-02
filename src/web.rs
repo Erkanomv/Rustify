@@ -595,8 +595,26 @@ impl Back {
 
     /// The Jam this account is in: its link and who's there. `start` opens one if there is none.
     pub(super) async fn jam(&self, start: bool) -> Res<Jam> {
-        let v = self.get(if start { "/social-connect/v2/sessions/current_or_new?activate=true" } else { "/social-connect/v2/sessions/current" }).await?;
+        let now = self.get("/social-connect/v2/sessions/current").await;
+        if !start || now.as_ref().is_ok_and(|v| v["active"] != false) {
+            return self.jam_of(&now?).await;
+        }
+        let device = self.jam_device().await?;
+        let v = self.jam_ask("v3/sessions/new", serde_json::json!({"activate": true, "local_device_id": device})).await?;
         self.jam_of(&v).await
+    }
+
+    /// The device a Jam belongs to: Rustify's own player. Without one, friends who open the link are told the host ended the Jam.
+    async fn jam_device(&self) -> Res<String> {
+        let c = self.cluster().await?;
+        let own = |id: &&String| c.device.get(*id).is_some_and(|d| d.name == "Rustify");
+        let id = Some(&c.active_device_id).filter(own).or_else(|| c.device.keys().find(own));
+        Ok(id.ok_or("Rustify's player isn't connected to Spotify")?.clone())
+    }
+
+    async fn jam_ask(&self, path: &str, body: Value) -> Res<Value> {
+        let s = self.session()?;
+        self.post(&s, &format!("{}/social-connect/{path}", s.spclient().base_url().await?), serde_json::to_vec(&body)?).await
     }
 
     /// Goes into someone else's Jam. Takes the short link people share, the long one, or the address inside it.
@@ -606,8 +624,9 @@ impl Back {
             at = self.http.get(&at).send().await?.url().to_string(); // it leads to the long one
         }
         let token = jam_token(&at).ok_or("that's not a Jam link")?;
-        let path = format!("/social-connect/v2/sessions/join/{token}?playback_control=listen_and_control&join_type=deeplinking");
-        let v: Value = serde_json::from_slice(&self.session()?.spclient().request_as_json(&http::Method::POST, &path, None, None).await?)?;
+        let attempt = format!("{:032x}", crate::ui::id((token, crate::app::unix_now())));
+        let ask = serde_json::json!({"join_token": token, "join_type": "deeplinking", "playback_control": "LISTEN_AND_CONTROL", "permission_mode": "FULL", "local_device_id": self.jam_device().await?, "join_attempt_id": attempt});
+        let v = self.jam_ask("v3/sessions/join", ask).await?;
         self.jam_of(&v).await
     }
 
@@ -643,8 +662,10 @@ impl Back {
         if l.starts_with("https://") { Ok(l.into()) } else { Err("no link in the answer".into()) }
     }
 
-    pub(super) async fn end_jam(&self, id: &str) -> Res<()> {
-        self.session()?.spclient().request(&http::Method::DELETE, &format!("/social-connect/v3/sessions/{id}"), None, None).await?;
+    /// Ends the Jam for everyone, or only leaves it if somebody else started it.
+    pub(super) async fn end_jam(&self, id: &str, mine: bool) -> Res<()> {
+        let (how, path) = if mine { (http::Method::DELETE, "") } else { (http::Method::POST, "/leave") };
+        self.session()?.spclient().request(&how, &format!("/social-connect/v3/sessions/{id}{path}"), None, None).await?;
         Ok(())
     }
 }

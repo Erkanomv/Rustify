@@ -703,7 +703,12 @@ impl App {
             }
             Ev::Sleep => {}
             Ev::Open(uri) => self.acts.push(Act::Go(Route::Page(uri))),
-            Ev::Jam(j) => self.jam = j,
+            Ev::Jam(j) => {
+                if self.jam.is_some() && j.is_none() {
+                    self.say("The Jam is over, so its link stopped working. Start a new one to get a fresh link.");
+                }
+                self.jam = j;
+            }
             Ev::Update(n, step) => {
                 if step == Step::Out && self.news.as_ref().is_some_and(|x| x.0 == n || matches!(x.1, Step::Getting | Step::Ready)) {
                     return; // already on it, or one is waiting for the restart
@@ -1477,7 +1482,7 @@ impl App {
             }
             Act::EndJam => {
                 if let Some(j) = self.jam.take() {
-                    self.send(Cmd::EndJam(j.id));
+                    self.send(Cmd::EndJam(j.id, j.mine));
                 }
             }
             Act::JoinJam(link) => {

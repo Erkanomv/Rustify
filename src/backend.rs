@@ -94,7 +94,7 @@ pub enum Cmd {
     Credits(String, bool),
     /// Look for a Jam, start one, or end the one with this id.
     Jam(bool),
-    EndJam(String),
+    EndJam(String, bool),
     JoinJam(String),
     /// A friend added this to the shared queue.
     Added(String),
@@ -445,15 +445,18 @@ pub fn run(rx: Receiver<Cmd>, tx: Sender<Ev>, wake: impl Fn() + Send + Clone + S
                     Ok(j) => b.say(Ev::Jam(Some(j))),
                     Err(e) => {
                         note(&format!("jam: {e}"));
-                        b.say(Ev::Jam(None));
+                        // a bad connection doesn't end a Jam
+                        if start || e.downcast_ref::<librespot_core::Error>().is_some_and(|e| matches!(e.kind, librespot_core::error::ErrorKind::NotFound)) {
+                            b.say(Ev::Jam(None));
+                        }
                         if start {
                             b.say(Ev::Say("Spotify didn't start a Jam for this account".into()));
                         }
                     }
                 }
             })),
-            Cmd::EndJam(id) => drop(rt.spawn(async move {
-                match b.end_jam(&id).await {
+            Cmd::EndJam(id, mine) => drop(rt.spawn(async move {
+                match b.end_jam(&id, mine).await {
                     Ok(()) => b.say(Ev::Jam(None)),
                     Err(e) => b.trouble("Ending the Jam", e),
                 }
@@ -762,17 +765,22 @@ impl Back {
 
     /// What is playing on the account right now, on whichever device. Looking registers nothing and changes nothing.
     async fn look(&self) -> Res<Look> {
+        let mut c = self.cluster().await?;
+        let p = c.player_state.take().unwrap_or_default();
+        // shortcut: Rustify's own player is known by its name, so another device called "Rustify" would be taken for it
+        let own = c.device.get(&c.active_device_id).is_some_and(|d| d.name == "Rustify");
+        Ok(Look { uri: p.track.uri.clone(), id: p.playback_id, own, playing: p.is_playing && !p.is_paused && !p.is_buffering, pos: p.position_as_of_timestamp, ts: p.timestamp, len: p.duration, now: c.server_timestamp_ms, device: c.active_device_id })
+    }
+
+    /// The account's devices, and what the active one plays.
+    async fn cluster(&self) -> Res<librespot_protocol::connect::Cluster> {
         let s = self.session()?;
         let token = s.login5().auth_token().await?;
         let ask = http::Request::get(format!("{}/connect-state/v1/cluster?device_id={}", s.spclient().base_url().await?, s.device_id()))
             .header(http::header::ACCEPT, "application/x-protobuf")
             .header(http::header::AUTHORIZATION, format!("{} {}", token.token_type, token.access_token))
             .header("client-token", s.spclient().client_token().await?);
-        let mut c = librespot_protocol::connect::Cluster::parse_from_bytes(&s.http_client().request_body(ask.body(Default::default())?).await?)?;
-        let p = c.player_state.take().unwrap_or_default();
-        // shortcut: Rustify's own player is known by its name, so another device called "Rustify" would be taken for it
-        let own = c.device.get(&c.active_device_id).is_some_and(|d| d.name == "Rustify");
-        Ok(Look { uri: p.track.uri.clone(), id: p.playback_id, own, playing: p.is_playing && !p.is_paused && !p.is_buffering, pos: p.position_as_of_timestamp, ts: p.timestamp, len: p.duration, now: c.server_timestamp_ms, device: c.active_device_id })
+        Ok(librespot_protocol::connect::Cluster::parse_from_bytes(&s.http_client().request_body(ask.body(Default::default())?).await?)?)
     }
 
     /// Times what other devices play: every ten seconds while one does, otherwise twice a minute.
@@ -2002,7 +2010,7 @@ mod tests {
         if old.is_some() {
             return println!("that Jam was there before, left alone");
         }
-        send(Cmd::EndJam(j.id));
+        send(Cmd::EndJam(j.id, j.mine));
         println!("ended: {}", jam().is_none());
         send(Cmd::Jam(false));
         println!("still there: {}", jam().is_some());
