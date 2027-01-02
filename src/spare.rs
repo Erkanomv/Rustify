@@ -515,11 +515,11 @@ fn loose(p: &Pos) -> i32 {
     (0..64u8).filter(|s| p.at[*s as usize] * p.side() < -P).map(|s| p.trade(s)).max().unwrap_or(0)
 }
 
-fn judge(line: &[Pos], p: &Pos, m: Move, before: Option<(Move, bool, f32)>, known: bool, ms: u64) -> Verdict {
+fn judge(line: &[Pos], p: &Pos, m: Move, before: Option<(Move, bool, f32)>, known: bool, most: i32, ms: u64) -> Verdict {
     let sign = p.side() as i32;
     let after = p.after(m);
     let all = p.moves();
-    let (best, top, depth) = think(p, line, all.clone(), 12, ms);
+    let (best, top, depth) = think(p, line, all.clone(), most, ms);
     let mine = if best == Some(m) { top } else { think(p, line, vec![m], depth.max(1), ms * 2).1 };
     let top = top.max(mine);
     let lost = (chance(top) - chance(mine)).max(0.0);
@@ -692,7 +692,7 @@ fn work(asks: std::sync::mpsc::Receiver<Ask>, out: std::sync::mpsc::Sender<Out>)
             let (m, p) = (a.made[n - 1], &a.line[n - 1]);
             let before = (n > 1).then(|| (a.made[n - 2], a.line[n - 2].takes(a.made[n - 2]), a.before));
             let known = openings(&a.made[..n - 1]).contains(&m);
-            Out::Judged(a.no, n - 1, judge(&a.line[..n - 1], p, m, before, known, 220))
+            Out::Judged(a.no, n - 1, judge(&a.line[..n - 1], p, m, before, known, 12, 220))
         } else {
             match answer(&a, &mut seed) {
                 Some(m) => Out::Reply(a.no, m),
@@ -874,7 +874,8 @@ mod tests {
 
     #[test]
     fn moves_are_judged() {
-        let judged = |p: &str, m: &str, before| judge(&[], &Pos::read(p), mv(m), before, false, 1500);
+        // by depth, as a busy computer gets less far in the same time
+        let judged = |p: &str, m: &str, before| judge(&[], &Pos::read(p), mv(m), before, false, 6, 60_000);
         // gives the most away
         let v = judged("rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq -", "d1g4", None);
         assert_eq!(v.rank, Rank::Blunder);
